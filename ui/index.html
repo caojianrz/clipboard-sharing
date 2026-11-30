@@ -1,0 +1,944 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ClipShare</title>
+    <style>
+      :root {
+        --bg: #f2f2f7;
+        --card: #ffffff;
+        --line: rgba(0, 0, 0, 0.07);
+        --text: #1c1c1e;
+        --sub: #8a8a8e;
+        --accent: #2563eb;
+        --accent-soft: rgba(37, 99, 235, 0.1);
+        --ok: #15803d;
+        --warn: #b45309;
+        --err: #b91c1c;
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.05), 0 8px 24px rgba(0, 0, 0, 0.06);
+        --badge-text: #1e40af;
+        --badge-image: #7c2d92;
+        --badge-files: #a16207;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #1c1c1e;
+          --card: #2c2c2e;
+          --line: rgba(255, 255, 255, 0.09);
+          --text: #f2f2f7;
+          --sub: #98989f;
+          --accent: #4f86f7;
+          --accent-soft: rgba(79, 134, 247, 0.16);
+          --ok: #4ade80;
+          --warn: #fbbf24;
+          --err: #f87171;
+          --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 30px rgba(0, 0, 0, 0.35);
+          --badge-text: #93b4fd;
+          --badge-image: #d8b4fe;
+          --badge-files: #fcd34d;
+        }
+      }
+      * {
+        box-sizing: border-box;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+      }
+      body {
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+          "Microsoft YaHei", system-ui, sans-serif;
+        overflow: hidden;
+      }
+      .app {
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+      }
+
+      header {
+        display: flex;
+        align-items: center;
+        gap: 11px;
+        padding: 14px 16px 12px;
+      }
+      .logo {
+        width: 34px;
+        height: 34px;
+        border-radius: 9px;
+        flex: none;
+      }
+      .brand {
+        flex: 1;
+        min-width: 0;
+      }
+      .title {
+        font-size: 15px;
+        font-weight: 650;
+        letter-spacing: 0.1px;
+      }
+      .sub {
+        font-size: 11.5px;
+        color: var(--sub);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .pill {
+        flex: none;
+        font-size: 11.5px;
+        font-weight: 600;
+        padding: 4px 9px;
+        border-radius: 99px;
+        background: var(--card);
+        color: var(--sub);
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        box-shadow: var(--shadow);
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--sub);
+      }
+      .dot.on {
+        background: #22c55e;
+        box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18);
+      }
+      .dot.paused {
+        background: var(--warn);
+        box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.18);
+      }
+
+      main {
+        flex: 1;
+        overflow-y: auto;
+        padding: 0 16px 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      main::-webkit-scrollbar {
+        width: 8px;
+      }
+      main::-webkit-scrollbar-thumb {
+        background: rgba(128, 128, 128, 0.28);
+        border-radius: 4px;
+        border: 2px solid transparent;
+        background-clip: content-box;
+      }
+      .card {
+        background: var(--card);
+        border-radius: 12px;
+        box-shadow: var(--shadow);
+        overflow: hidden;
+      }
+      .card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 13px 6px;
+        font-size: 11.5px;
+        font-weight: 650;
+        color: var(--sub);
+        letter-spacing: 0.3px;
+        text-transform: uppercase;
+      }
+      .card-head .count {
+        font-weight: 600;
+        text-transform: none;
+        letter-spacing: 0;
+      }
+
+      .peer {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        padding: 9px 13px;
+        border-top: 1px solid var(--line);
+      }
+      .peer:first-of-type {
+        border-top: none;
+      }
+      .avatar {
+        width: 26px;
+        height: 26px;
+        border-radius: 8px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-weight: 700;
+        font-size: 12px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex: none;
+      }
+      .peer-main {
+        flex: 1;
+        min-width: 0;
+      }
+      .peer-name {
+        font-weight: 550;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .peer-id {
+        font-size: 11px;
+        color: var(--sub);
+        font-variant-numeric: tabular-nums;
+      }
+      .live {
+        font-size: 11px;
+        color: var(--ok);
+        font-weight: 600;
+      }
+
+      .empty {
+        padding: 16px 13px 18px;
+        color: var(--sub);
+        font-size: 12.5px;
+        text-align: center;
+        border-top: 1px solid var(--line);
+      }
+
+      .item {
+        display: flex;
+        gap: 9px;
+        padding: 8px 13px;
+        border-top: 1px solid var(--line);
+        align-items: flex-start;
+      }
+      .item:first-of-type {
+        border-top: none;
+      }
+      .badge {
+        flex: none;
+        width: 20px;
+        height: 20px;
+        border-radius: 6px;
+        font-size: 11px;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: var(--accent-soft);
+        color: var(--accent);
+        margin-top: 1px;
+      }
+      .badge.image {
+        background: rgba(168, 85, 247, 0.14);
+        color: var(--badge-image);
+      }
+      .badge.files {
+        background: rgba(234, 179, 8, 0.16);
+        color: var(--badge-files);
+      }
+      .item-main {
+        flex: 1;
+        min-width: 0;
+      }
+      .item-title {
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        word-break: break-word;
+        font-size: 12.5px;
+      }
+      .item-meta {
+        font-size: 11px;
+        color: var(--sub);
+        margin-top: 1px;
+        display: flex;
+        gap: 6px;
+        align-items: center;
+      }
+      .arrow {
+        font-weight: 700;
+      }
+      .arrow.out {
+        color: var(--accent);
+      }
+      .arrow.in {
+        color: var(--ok);
+      }
+      .ts {
+        flex: none;
+        font-size: 10.5px;
+        color: var(--sub);
+        font-variant-numeric: tabular-nums;
+        margin-top: 2px;
+      }
+
+      .tf {
+        padding: 9px 13px;
+        border-top: 1px solid var(--line);
+      }
+      .tf:first-of-type {
+        border-top: none;
+      }
+      .tf-head {
+        display: flex;
+        justify-content: space-between;
+        font-size: 12px;
+        margin-bottom: 5px;
+      }
+      .tf-head .pct {
+        color: var(--sub);
+        font-variant-numeric: tabular-nums;
+      }
+      .bar {
+        height: 4px;
+        border-radius: 99px;
+        background: var(--line);
+        overflow: hidden;
+      }
+      .bar > i {
+        display: block;
+        height: 100%;
+        border-radius: 99px;
+        background: var(--accent);
+        transition: width 0.18s ease-out;
+      }
+
+      footer {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 16px 14px;
+        border-top: 1px solid var(--line);
+        background: var(--bg);
+      }
+      .cacheline {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 0 4px 6px;
+        font-size: 11px;
+        color: var(--sub);
+      }
+      .link {
+        font: inherit;
+        font-size: 11px;
+        color: var(--accent);
+        background: none;
+        border: none;
+        padding: 2px 2px;
+        cursor: pointer;
+      }
+      .link:hover {
+        text-decoration: underline;
+      }
+      .link:disabled {
+        color: var(--sub);
+        cursor: default;
+        text-decoration: none;
+      }
+      .field {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11.5px;
+        color: var(--sub);
+      }
+      select {
+        font: inherit;
+        font-size: 11.5px;
+        color: var(--text);
+        background: var(--card);
+        border: none;
+        border-radius: 7px;
+        padding: 4px 6px;
+        box-shadow: var(--shadow);
+        outline: none;
+      }
+      .btn {
+        font: inherit;
+        font-size: 11.5px;
+        font-weight: 550;
+        color: var(--text);
+        background: var(--card);
+        border: none;
+        border-radius: 7px;
+        padding: 6px 10px;
+        cursor: pointer;
+        box-shadow: var(--shadow);
+      }
+      .btn:hover {
+        filter: brightness(0.97);
+      }
+      .btn:active {
+        transform: translateY(0.5px);
+      }
+      .btn.primary {
+        background: var(--accent);
+        color: #fff;
+      }
+      .btn.ghost {
+        background: transparent;
+        box-shadow: none;
+        color: var(--sub);
+      }
+      .spacer {
+        flex: 1;
+      }
+
+      #toasts {
+        position: fixed;
+        left: 50%;
+        bottom: 62px;
+        transform: translateX(-50%);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        align-items: center;
+        pointer-events: none;
+        z-index: 50;
+      }
+      .toast {
+        background: rgba(28, 28, 30, 0.92);
+        color: #fff;
+        font-size: 12px;
+        font-weight: 500;
+        padding: 7px 13px;
+        border-radius: 99px;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+        animation: pop 0.18s ease-out;
+        max-width: 380px;
+        text-align: center;
+      }
+      @media (prefers-color-scheme: dark) {
+        .toast {
+          background: rgba(240, 240, 245, 0.95);
+          color: #1c1c1e;
+        }
+      }
+      @keyframes pop {
+        from {
+          opacity: 0;
+          transform: translateY(6px) scale(0.97);
+        }
+        to {
+          opacity: 1;
+          transform: none;
+        }
+      }
+
+      .overlay {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.34);
+        backdrop-filter: blur(2px);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 22px;
+        z-index: 60;
+        animation: fade 0.14s ease-out;
+      }
+      @keyframes fade {
+        from {
+          opacity: 0;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+      .modal {
+        width: 100%;
+        max-width: 380px;
+        background: var(--card);
+        border-radius: 14px;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.4);
+        padding: 18px;
+        animation: pop 0.16s ease-out;
+      }
+      .modal h2 {
+        margin: 0 0 4px;
+        font-size: 15px;
+      }
+      .modal p {
+        margin: 0;
+        color: var(--sub);
+        font-size: 12.5px;
+      }
+      .warnline {
+        margin-top: 10px;
+        font-size: 11.5px;
+        color: var(--warn);
+        background: rgba(251, 191, 36, 0.12);
+        border-radius: 8px;
+        padding: 7px 9px;
+        line-height: 1.4;
+      }
+      .filelist {
+        margin: 11px 0 0;
+        max-height: 168px;
+        overflow-y: auto;
+        border: 1px solid var(--line);
+        border-radius: 9px;
+      }
+      .filerow {
+        display: flex;
+        gap: 8px;
+        padding: 5px 9px;
+        font-size: 11.5px;
+        border-top: 1px solid var(--line);
+      }
+      .filerow:first-child {
+        border-top: none;
+      }
+      .filerow .rel {
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .filerow .sz {
+        color: var(--sub);
+        font-variant-numeric: tabular-nums;
+      }
+      .code {
+        font: 650 30px/1.1 ui-monospace, SFMono-Regular, Menlo, monospace;
+        letter-spacing: 5px;
+        text-align: center;
+        margin: 14px 0;
+        color: var(--text);
+      }
+      .actions {
+        display: flex;
+        gap: 8px;
+        justify-content: flex-end;
+        margin-top: 14px;
+      }
+      .actions .btn {
+        padding: 7px 14px;
+        font-size: 12.5px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <header>
+        <img class="logo" src="icon.png" alt="" />
+        <div class="brand">
+          <div class="title">ClipShare</div>
+          <div class="sub" id="devname">正在启动…</div>
+        </div>
+        <div class="pill" id="status"><span class="dot" id="dot"></span><span id="statusText">启动中</span></div>
+      </header>
+
+      <main>
+        <section class="card">
+          <div class="card-head"><span>已连接设备</span><span class="count" id="peerCount"></span></div>
+          <div id="peers"></div>
+        </section>
+
+        <section id="transfers"></section>
+
+        <section class="card">
+          <div class="card-head"><span>同步记录</span><span class="count" id="histCount"></span></div>
+          <div id="history"></div>
+        </section>
+
+        <div class="cacheline">
+          <span id="cacheText">收件箱 —</span>
+          <button class="link" id="cleanBtn">清理缓存</button>
+        </div>
+      </main>
+
+      <footer>
+        <div class="field">
+          自动接收
+          <select id="autoAccept">
+            <option value="0">关闭</option>
+            <option value="5">≤5 MB</option>
+            <option value="20">≤20 MB</option>
+            <option value="100">≤100 MB</option>
+            <option value="1024">≤1 GB</option>
+          </select>
+        </div>
+        <div class="spacer"></div>
+        <button class="btn" id="pauseBtn">暂停</button>
+        <button class="btn" id="inboxBtn">收件箱</button>
+      </footer>
+    </div>
+
+    <div id="toasts"></div>
+    <div id="modal-root"></div>
+
+    <script>
+      const TAURI = window.__TAURI__;
+      const invoke = TAURI?.core?.invoke;
+      const listen = TAURI?.event?.listen;
+
+      const el = (id) => document.getElementById(id);
+      const state = {
+        info: null,
+        peers: [],
+        history: [],
+        transfers: new Map(),
+        paused: false,
+        cache: null,
+      };
+
+      function humanSize(v) {
+        if (v >= 1024 * 1024 * 1024) return (v / 1073741824).toFixed(1) + " GB";
+        if (v >= 1024 * 1024) return (v / 1048576).toFixed(1) + " MB";
+        if (v >= 1024) return Math.round(v / 1024) + " KB";
+        return v + " B";
+      }
+
+      function renderCache() {
+        const c = state.cache;
+        el("cacheText").textContent = c
+          ? `收件箱 ${c.entries} 项 · ${humanSize(c.bytes)}`
+          : "收件箱 —";
+        el("cacheText").title = c
+          ? "收下来的文件留在这里，剪贴板还引用着的那份不会被清理"
+          : "";
+      }
+
+      const ESC = (s) =>
+        String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+      function size(v) {
+        if (!v) return "0 B";
+        if (v >= 1073741824) return (v / 1073741824).toFixed(2) + " GB";
+        if (v >= 1048576) return (v / 1048576).toFixed(1) + " MB";
+        if (v >= 1024) return Math.round(v / 1024) + " KB";
+        return v + " B";
+      }
+      function clock(ms) {
+        const d = new Date(ms);
+        const p = (n) => String(n).padStart(2, "0");
+        return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+      }
+      function initials(name) {
+        const t = (name || "?").trim();
+        return /[\u4e00-\u9fa5]/.test(t) ? t.slice(-1) : t.slice(0, 1).toUpperCase();
+      }
+
+      // ---------- 渲染 ----------
+      function renderHeader() {
+        const s = state.info;
+        if (!s) return;
+        el("devname").textContent = s.name + " · " + s.home;
+        el("devname").title = s.home;
+        const n = state.peers.length;
+        const dot = el("dot");
+        dot.className = "dot " + (state.paused ? "paused" : n ? "on" : "");
+        el("statusText").textContent = state.paused
+          ? "已暂停"
+          : n
+          ? `已连接 ${n} 台`
+          : "等待设备";
+      }
+
+      function renderPeers() {
+        const box = el("peers");
+        el("peerCount").textContent = state.peers.length ? `${state.peers.length} 台` : "";
+        if (!state.peers.length) {
+          box.innerHTML = `<div class="empty">同一 WiFi 下的设备打开 ClipShare 就会自动出现在这里</div>`;
+          return;
+        }
+        box.innerHTML = state.peers
+          .map(
+            (p) => `
+          <div class="peer">
+            <div class="avatar">${ESC(initials(p.name))}</div>
+            <div class="peer-main">
+              <div class="peer-name">${ESC(p.name)}</div>
+              <div class="peer-id">${ESC(p.short)} · 已加密</div>
+            </div>
+            <div class="live">在线</div>
+          </div>`
+          )
+          .join("");
+      }
+
+      function renderTransfers() {
+        const box = el("transfers");
+        const list = [...state.transfers.values()];
+        if (!list.length) {
+          box.innerHTML = "";
+          return;
+        }
+        box.innerHTML =
+          `<section class="card"><div class="card-head"><span>传输中</span></div>` +
+          list
+            .map((t) => {
+              const pct = t.total ? Math.min(100, Math.round((t.done / t.total) * 100)) : 0;
+              const label = t.dir === "in" ? "接收" : "发送";
+              return `<div class="tf">
+                <div class="tf-head"><span>${label}${t.peer ? " · " + ESC(t.peer) : ""}</span>
+                <span class="pct">${size(t.done)} / ${size(t.total)} · ${pct}%</span></div>
+                <div class="bar"><i style="width:${pct}%"></i></div>
+              </div>`;
+            })
+            .join("") +
+          `</section>`;
+      }
+
+      function renderHistory() {
+        const box = el("history");
+        el("histCount").textContent = state.history.length ? `${state.history.length} 条` : "";
+        if (!state.history.length) {
+          box.innerHTML = `<div class="empty">在任意应用里复制一段文字、截图或文件，就会出现在这里</div>`;
+          return;
+        }
+        box.innerHTML = state.history
+          .map((h) => {
+            const tag = h.kind === "image" ? "image" : h.kind === "files" ? "files" : "";
+            const letter = h.kind === "image" ? "图" : h.kind === "files" ? "件" : "文";
+            const arrow = h.dir === "out" ? "↑" : "↓";
+            return `<div class="item">
+              <div class="badge ${tag}">${letter}</div>
+              <div class="item-main">
+                <div class="item-title">${ESC(h.title)}</div>
+                <div class="item-meta"><span class="arrow ${h.dir}">${arrow}</span>${ESC(h.meta)}</div>
+              </div>
+              <div class="ts">${clock(h.ts)}</div>
+            </div>`;
+          })
+          .join("");
+      }
+
+      function toast(text, level = "info") {
+        const box = el("toasts");
+        const d = document.createElement("div");
+        d.className = "toast";
+        d.textContent = text;
+        box.appendChild(d);
+        setTimeout(() => {
+          d.style.transition = "opacity .25s, transform .25s";
+          d.style.opacity = "0";
+          d.style.transform = "translateY(6px)";
+          setTimeout(() => d.remove(), 260);
+        }, 2600);
+      }
+
+      // ---------- 弹框 ----------
+      function closeModal() {
+        el("modal-root").innerHTML = "";
+        state.offerKey = null;
+      }
+
+      function showOffer(o) {
+        state.offerKey = o.id;
+        const shown = o.entries.slice(0, 40);
+        const files = shown.filter((e) => !e.dir).length;
+        const rest = o.entries.length - shown.length;
+        // entries 在引擎侧最多带 60 条，超出时只知道文件总数
+        const truncatedOnly = rest === 0 && o.count > files;
+        el("modal-root").innerHTML = `
+          <div class="overlay">
+            <div class="modal">
+              <h2>${ESC(o.peer)} 想发送 ${o.count} 个文件</h2>
+              <p>共 ${size(o.total)}，接收完成前不会占用你现在的剪贴板</p>
+              <div class="warnline">确认后才会开始传输。传输完成前剪贴板不会变化，现在粘贴会是上一次的内容。</div>
+              <div class="filelist">
+                ${shown
+                  .map(
+                    (e) =>
+                      `<div class="filerow"><span class="rel">${ESC(e.rel)}${e.dir ? "/" : ""}</span><span class="sz">${e.dir ? "" : size(e.size)}</span></div>`
+                  )
+                  .join("")}
+                ${rest > 0 ? `<div class="filerow"><span class="rel">…还有 ${rest} 项</span></div>` : ""}
+                ${truncatedOnly ? `<div class="filerow"><span class="rel">…共 ${o.count} 个文件</span></div>` : ""}
+              </div>
+              <div class="actions">
+                <button class="btn" id="offerReject">拒绝</button>
+                <button class="btn primary" id="offerAccept">接收</button>
+              </div>
+            </div>
+          </div>`;
+        el("offerAccept").onclick = () => answerOffer(true);
+        el("offerReject").onclick = () => answerOffer(false);
+        el("offerAccept").focus();
+      }
+
+      async function answerOffer(ok) {
+        const key = state.offerKey;
+        if (!key) return;
+        closeModal();
+        await invoke("answer", { key, ok });
+      }
+
+      function showPair(p) {
+        state.pairKey = p.key;
+        el("modal-root").innerHTML = `
+          <div class="overlay">
+            <div class="modal">
+              <h2>「${ESC(p.name)}」请求连接</h2>
+              <p>请确认对方屏幕上显示的是同一个配对码</p>
+              <div class="code">${ESC(p.sas)}</div>
+              <div class="warnline">两端不一致说明有人正在中间劫持，务必拒绝。信任后不再询问。</div>
+              <div class="actions">
+                <button class="btn" id="pairReject">拒绝</button>
+                <button class="btn primary" id="pairAccept">允许</button>
+              </div>
+            </div>
+          </div>`;
+        el("pairAccept").onclick = () => answerPair(true);
+        el("pairReject").onclick = () => answerPair(false);
+        el("pairAccept").focus();
+      }
+
+      async function answerPair(ok) {
+        const key = state.pairKey;
+        if (!key) return;
+        closeModal();
+        await invoke("answer", { key, ok });
+      }
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          if (state.offerKey) answerOffer(false);
+          else if (state.pairKey) answerPair(false);
+        }
+        if (e.key === "Enter") {
+          if (state.offerKey) answerOffer(true);
+          else if (state.pairKey) answerPair(true);
+        }
+      });
+
+      // ---------- 底部控制 ----------
+      el("autoAccept").onchange = async (e) => {
+        const mb = Number(e.target.value);
+        await invoke("set_auto_accept", { mb });
+        toast(mb === 0 ? "不再自动接收文件" : `小于 ${mb} MB 的文件会自动接收`);
+      };
+
+      el("pauseBtn").onclick = async () => {
+        state.paused = !state.paused;
+        await invoke("set_paused", { paused: state.paused });
+        syncPauseUi();
+        renderHeader();
+      };
+
+      function syncPauseUi() {
+        el("pauseBtn").textContent = state.paused ? "恢复" : "暂停";
+        el("pauseBtn").classList.toggle("primary", state.paused);
+      }
+
+      el("inboxBtn").onclick = () => invoke("open_inbox").catch((e) => toast(String(e), "err"));
+
+      el("cleanBtn").onclick = async () => {
+        el("cleanBtn").disabled = true;
+        // 引擎清完会回一条 cache 事件，那时再恢复按钮
+        const timer = setTimeout(() => (el("cleanBtn").disabled = false), 4000);
+        try {
+          await invoke("clean_cache");
+        } catch (e) {
+          clearTimeout(timer);
+          el("cleanBtn").disabled = false;
+          toast(String(e), "err");
+        }
+      };
+
+      // ---------- 事件接入 ----------
+      async function boot() {
+        if (!invoke) {
+          el("devname").textContent = "请从桌面应用启动";
+          return;
+        }
+        listen("state", (e) => {
+          state.info = e.payload;
+          state.paused = !!e.payload.paused;
+          const mb = e.payload.auto_accept_mb;
+          const opt = [...el("autoAccept").options].find((o) => Number(o.value) === mb);
+          el("autoAccept").value = opt ? String(mb) : "20";
+          syncPauseUi();
+          renderHeader();
+        });
+        listen("peers", (e) => {
+          state.peers = e.payload;
+          renderPeers();
+          renderHeader();
+        });
+        listen("history", (e) => {
+          state.history.unshift(e.payload);
+          if (state.history.length > 120) state.history.length = 120;
+          renderHistory();
+        });
+        listen("progress", (e) => {
+          const p = e.payload;
+          if (p.done >= p.total) {
+            setTimeout(() => {
+              state.transfers.delete(p.id);
+              renderTransfers();
+            }, 900);
+            const cur = state.transfers.get(p.id);
+            if (cur) {
+              cur.done = p.done;
+              renderTransfers();
+            }
+          } else {
+            const cur = state.transfers.get(p.id) || { id: p.id, dir: p.dir, done: 0, total: p.total };
+            cur.done = p.done;
+            cur.total = p.total;
+            state.transfers.set(p.id, cur);
+            renderTransfers();
+          }
+        });
+        listen("offer", (e) => showOffer(e.payload));
+        listen("offer-done", () => {
+          if (state.offerKey) closeModal();
+        });
+        listen("pair-request", (e) => showPair(e.payload));
+        listen("pair-done", () => closeModal());
+        listen("paused", (e) => {
+          state.paused = !!e.payload;
+          syncPauseUi();
+          renderHeader();
+        });
+        listen("toast", (e) => toast(e.payload.text, e.payload.level));
+        listen("cache", (e) => {
+          state.cache = e.payload;
+          renderCache();
+          el("cleanBtn").disabled = false;
+        });
+
+        // 事件可能先于页面加载完成发出，主动拉一次快照兜底
+        for (let i = 0; i < 20; i++) {
+          const s = await invoke("get_state");
+          if (s) {
+            state.info = s;
+            state.paused = !!s.paused;
+            const mb = s.auto_accept_mb;
+            const opt = [...el("autoAccept").options].find((o) => Number(o.value) === mb);
+            el("autoAccept").value = opt ? String(mb) : "20";
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        syncPauseUi();
+        renderHeader();
+        renderPeers();
+        renderHistory();
+
+        // 缓存占用也是快照型数据，事件可能已经发过了
+        const c = await invoke("get_cache");
+        if (c) {
+          state.cache = c;
+          renderCache();
+        }
+
+        invoke("ui_ready");
+      }
+
+      boot();
+    </script>
+  </body>
+</html>

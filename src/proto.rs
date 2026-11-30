@@ -1,0 +1,63 @@
+use serde::{Deserialize, Serialize};
+
+/// 文件分片大小。必须小于 Noise 单消息上限（65535 - 16 字节标签 - 1 字节类型）。
+pub const CHUNK_SIZE: usize = 60_000;
+
+pub const KIND_JSON: u8 = 0;
+pub const KIND_BLOB: u8 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileEntry {
+    /// 相对路径，始终用 '/' 分隔，且不含 ".."
+    pub rel: String,
+    pub size: u64,
+    pub dir: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "t")]
+pub enum Msg {
+    Hello {
+        device_id: String,
+        device_name: String,
+    },
+    Text {
+        id: String,
+        hash: String,
+        text: String,
+    },
+    /// 图片头，紧跟若干个 KIND_BLOB 帧，累计到 len 字节为止
+    ImageHead {
+        id: String,
+        hash: String,
+        width: u32,
+        height: u32,
+        len: u32,
+    },
+    /// 只发元数据，等对方确认后再传字节。这是「不预取」的关键。
+    FileOffer {
+        id: String,
+        total: u64,
+        entries: Vec<FileEntry>,
+    },
+    FileAccept {
+        id: String,
+    },
+    FileReject {
+        id: String,
+    },
+    FileBegin {
+        id: String,
+        index: usize,
+        rel: String,
+        size: u64,
+    },
+    /// 紧跟若干个 KIND_BLOB 帧
+    FileEnd {
+        id: String,
+        index: usize,
+    },
+    FileDone {
+        id: String,
+    },
+}

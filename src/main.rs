@@ -1,0 +1,183 @@
+mod app;
+mod cache;
+mod channel;
+mod clip;
+mod crypto;
+mod engine;
+mod files;
+mod net;
+mod platform;
+mod proto;
+mod ui;
+
+use clip::ClipContent;
+use engine::{Config, Prompter};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+const HELP: &str = "\
+clipshare — 局域网剪贴板共享
+
+直接运行（无参数）   打开托盘界面
+--headless           不开窗口，纯终端模式（调试协议用）
+--dump               打印当前剪贴板的真实格式
+--set-text <文本>     把文本放进剪贴板（模拟复制）
+--set-files <路径...> 把文件放进剪贴板（模拟复制文件）
+--gc                 清理一次收件箱缓存（默认按 TTL，--all 忽略 TTL，--dry 只看不删）
+
+环境变量
+CLIPSHARE_HOME            数据目录，默认 ~/.clipshare
+CLIPSHARE_NAME            设备显示名
+CLIPSHARE_PEERS           手动指定对端，如 192.168.1.7:48621
+CLIPSHARE_DISCOVERY_PORT  UDP 发现端口，默认 48620
+CLIPSHARE_AUTO_ACCEPT_MB  小于该值自动接收，默认 20
+CLIPSHARE_AUTO_PAIR=1     自动接受配对（仅开发用，正式环境别有）
+CLIPSHARE_NO_SEND=1       只接收不同步出去（展示机 / 联调时定住方向）
+CLIPSHARE_SHOW=1          启动时强制显示窗口
+CLIPSHARE_CACHE_TTL_HOURS 收件箱保留小时数，默认 24
+CLIPSHARE_CACHE_MAX_MB    收件箱容量上限，默认 2048
+CLIPSHARE_GC_INTERVAL_SEC 后台清理间隔秒数，默认 300
+";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let first = args.first().map(|s| s.as_str());
+
+    match first {
+        Some("--help") | Some("-h") => {
+            print!("{HELP}");
+            return;
+        }
+        Some("--dump") => {
+            dump();
+            return;
+        }
+        Some("--set-text") => {
+            let text = args[1..].join(" ");
+            let ctx = platform::new_ctx().expect("剪贴板不可用");
+            platform::write_content(&ctx, &ClipContent::Text { text }).expect("写入失败");
+            println!("已放入文本");
+            return;
+        }
+        Some("--set-files") => {
+            set_files(&args[1..]);
+            return;
+        }
+        Some("--gc") => {
+            gc(&args[1..]);
+            return;
+        }
+        Some("--headless") => {
+            if let Err(e) = headless() {
+                eprintln!("启动失败: {e:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    if let Err(e) = app::run() {
+        eprintln!("启动失败: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+/// 纯终端模式：引擎 + 终端 UI，用来在没有窗口的环境里验证同步链路。
+fn headless() -> anyhow::Result<()> {
+    let cfg = Config::from_env();
+    let prompter = Arc::new(Prompter::default());
+    let ui: Arc<dyn ui::Ui> = Arc::new(ui::CliUi::new(cfg.auto_accept, prompter.clone()));
+    engine::start(cfg, ui, prompter)?;
+    engine::block_forever();
+    Ok(())
+}
+
+fn dump() {
+    use clipboard_rs::common::RustImage;
+    use clipboard_rs::Clipboard;
+    let ctx = platform::new_ctx().expect("剪贴板不可用");
+    println!("formats: {:?}", ctx.available_formats());
+    println!("files:   {:?}", ctx.get_files());
+    println!(
+        "text:    {:?}",
+        ctx.get_text()
+            .map(|t| t.chars().take(40).collect::<String>())
+    );
+    println!("image:   {:?}", ctx.get_image().map(|i| i.get_size()));
+    match platform::read_current(&ctx) {
+        Some(c) => println!("read_current => {:?}", engine::fingerprint(&c)),
+        None => println!("read_current => None"),
+    }
+}
+
+/// 命令行清理一次收件箱，用来验证策略和排查「文件不见了」的现场。
+fn gc(args: &[String]) {
+    let force = args.iter().any(|a| a == "--all");
+    let dry = args.iter().any(|a| a == "--dry");
+    let cfg = Config::from_env();
+    let inbox = cfg.home.join("inbox");
+    let policy = cache::Policy::from_env();
+
+    // 剪贴板当前引用的路径要保护起来，否则命令行清理会把用户正要粘的东西删掉
+    let clip_paths = match platform::new_ctx() {
+        Ok(ctx) => platform::read_files(&ctx),
+        Err(_) => Vec::new(),
+    };
+
+    let r = cache::sweep(
+        &inbox,
+        &policy,
+        &std::collections::HashSet::new(),
+        &clip_paths,
+        force,
+        dry,
+    );
+
+    println!("收件箱  {}", inbox.display());
+    println!(
+        "策略    TTL {} 小时 / 上限 {} / 最小保留 {} 分钟",
+        policy.ttl.as_secs() / 3600,
+        cache::human(policy.max_bytes),
+        policy.grace.as_secs() / 60
+    );
+    println!(
+        "清理前  {} 项 / {}",
+        r.before.entries,
+        cache::human(r.before.bytes)
+    );
+    println!(
+        "{} {} 项 / {}",
+        if dry { "可删除 " } else { "已删除 " },
+        r.removed,
+        cache::human(r.freed)
+    );
+    println!(
+        "保留    {} 项 / {}（其中 {} 项正被接收或剪贴板引用）",
+        r.after.entries,
+        cache::human(r.after.bytes),
+        r.frozen
+    );
+}
+
+fn set_files(paths: &[String]) {
+    let paths: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            std::fs::canonicalize(p)
+                .unwrap_or_else(|_| PathBuf::from(p))
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+    let n = paths.len();
+    let ctx = platform::new_ctx().expect("剪贴板不可用");
+    platform::write_content(&ctx, &ClipContent::Files { paths }).expect("写入失败");
+    println!("已把 {} 个路径放进剪贴板", n);
+    // macOS 的 pasteboard 数据由写入方进程持有，进程一退出内容就失效，
+    // 所以这里要停留一会儿，让其他实例有机会读到。
+    println!("保持 15 秒后退出…");
+    thread::sleep(Duration::from_secs(15));
+}

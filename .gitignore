@@ -1,0 +1,14 @@
+# Rust 构建产物
+/target/
+
+# Tauri 在 build 时生成的 schema，可重建
+/gen/schemas/
+
+# macOS 目录索引
+.DS_Store
+
+# 本地调试数据（不会出现在仓库里，留一条防止误提交）
+/.clipshare/
+
+# 助手的本地工作记录（含本机路径），不入库
+/.workbuddy/
