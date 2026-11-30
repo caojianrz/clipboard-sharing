@@ -11,18 +11,25 @@ bash tools/smoke.sh                    # macOS / Linux
 powershell -File tools\smoke.ps1       # Windows
 ```
 
-脚本在同一台机器上起一收一发两个实例，检查：互相发现 → 自动配对 → 文本到达对端剪贴板 →
+脚本在同一台机器上起一收一发两个实例，检查：互相发现 → 自动配对 → 文本被对端收下 →
 3 MB 文件 sha256 一致 + 子目录结构保留 → `--gc --dry` 正常。约 20 秒。
 
 Linux 无桌面时用 `xvfb-run -a bash tools/smoke.sh` 包一层。
 
+> 一个踩过的坑：判断「文本同步成功」不能去读接收端的剪贴板——同一台机器上两端共用
+> 系统剪贴板，读到的就是 setter 自己写进去的内容，永远为真。必须看接收端日志里有没有
+> 那条随机的文本标记。
+
 ## 第二层：CI 矩阵（GitHub）
 
-`.github/workflows/ci.yml` 在 ubuntu-22.04 / windows-latest / macos-14 上各跑一遍：
+`.github/workflows/ci.yml` 在 ubuntu-22.04 / windows-latest / macos-latest 上各跑一遍：
 引擎编译、单元测试、双实例冒烟；另有一个 job 装好 webkit 依赖编译托盘版本。
 
-注意：Windows 托管 runner 是服务化会话，剪贴板 API 可能打不开，那一步设了
-`continue-on-error`。**它通过不代表 Windows 能粘贴，真机验证不能省。**
+三个平台的冒烟都是真跑（Linux 用 Xvfb 提供 X11，Windows 与 macOS 用 runner 自带的桌面会话），
+每一项断言都是硬门禁，没有 `continue-on-error`。
+
+它有它测不到的东西：托盘图标、菜单项、粘到资源管理器的效果、防火墙弹窗、开机自启——
+这些只能真机点。
 
 ## 第三层：真机清单
 
@@ -75,3 +82,15 @@ cargo build --release
 2. **Windows 文件名非法字符**（`: * ? " < > |`）和保留名（`CON`、`NUL`）从 macOS/Linux
    发过去会创建失败——目前没有改名兜底。
 3. **大小写**：Windows 不区分大小写，从 macOS 同时发 `a.txt` 和 `A.txt` 会互相覆盖。
+
+## CI 头几轮抓到的东西
+
+真机矩阵的价值就在这里——下面是本机 macOS 上一直没暴露的问题：
+
+| 现象 | 根因 |
+|---|---|
+| Linux 上复制文件没反应，文本正常 | `get_files()` 在 X11 返回 `file://` URI，被当成字面路径去 `symlink_metadata`，必然失败；缓存保护也认不出剪贴板引用 |
+| Windows 上 4 个缓存测试挂 3 个 | 测试里 `File::open(目录)` 在 Windows 不可用；顺带发现 `last_use` 取 `max(标记, 目录mtime)` 会被写文件顶高，改成标记优先 |
+| 复制文件时对端收到一行路径文字 | 读文件列表抢在写入完成前，`get_files()` 返回空 → 降级读文本，把兜底的路径串当正文发了 |
+| 偶发「复制了没反应」 | 剪贴板监听漏事件（macOS 上文件变更收到、紧接着的文本变更没回调）；主循环加了 2 秒一次的只读文本轮询兜底 |
+| 冒烟脚本报「全部通过」但其实没跑 | PowerShell 参数名撞了只读自动变量 `$home`，异常被吞；改成 `Stop` + 检查项计数 |
