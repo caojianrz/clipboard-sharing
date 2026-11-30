@@ -88,18 +88,21 @@ else
 fi
 
 # ---------- 2. 文本 ----------
+# 注意：同一台机器上两端共用系统剪贴板，去读剪贴板等于读 setter 自己写的内容，
+# 什么都证明不了。必须看接收端日志里的「收到」记录。
 TEXT="smoke-text-$$-$(date +%s)"
-# HOLD 是为了让写剪贴板的进程活到对端读完（X11 的剪贴板由 owner 进程应答）
 CLIPSHARE_HOLD_SEC=25 "$BIN" --set-text "$TEXT" >"$WORK/set.log" 2>&1 &
 PIDS="$PIDS $!"
 
-if wait_for "接收端拿到文本" 20 sh -c "CLIPSHARE_HOME='$B' '$BIN' --dump | grep -qF '$TEXT'"; then
-    pass "文本：接收端剪贴板内容一致"
+got_text() { grep -qF "$TEXT" "$WORK/b.log"; }
+if wait_for "接收端记下这条文本" 25 got_text; then
+    pass "文本：接收端收到并记入历史"
 else
-    fail "文本：接收端没拿到「$TEXT」"
-    echo "----- 接收端 dump -----"
-    CLIPSHARE_HOME="$B" "$BIN" --dump
-    echo "----- b.log -----"; tail -20 "$WORK/b.log"
+    fail "文本：接收端没收到「$TEXT」"
+    echo "----- 发送端日志 -----"
+    tail -12 "$WORK/a.log"
+    echo "----- 接收端日志 -----"
+    tail -12 "$WORK/b.log"
 fi
 
 # ---------- 3. 文件 ----------

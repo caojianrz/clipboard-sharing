@@ -84,19 +84,22 @@ try {
     }
 
     # ---------- 2. 文本 ----------
+    # 同一台机器上两端共用系统剪贴板，读剪贴板等于读 setter 自己写的内容，证明不了什么。
+    # 必须看接收端日志里的「收到」记录。
     $text = "smoke-text-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
     $env:CLIPSHARE_HOLD_SEC = "30"
     $setter = Start-Process -FilePath $Bin -ArgumentList "--set-text", $text -NoNewWindow -PassThru
     $script:procs += $setter
 
-    $deadline = (Get-Date).AddSeconds(25)
-    $gotText = $false
-    while ((Get-Date) -lt $deadline) {
-        if ((Get-Dump $B).Contains($text)) { $gotText = $true; break }
-        Start-Sleep -Seconds 1
+    if (Wait-Log $bLog $text 25) {
+        Pass "文本：接收端收到并记入历史"
+    } else {
+        Fail "文本：接收端没收到「$text」"
+        Write-Host "----- 发送端日志 -----"
+        Get-Content $aLog -ErrorAction SilentlyContinue | Select-Object -Last 10
+        Write-Host "----- 接收端日志 -----"
+        Get-Content $bLog -ErrorAction SilentlyContinue | Select-Object -Last 10
     }
-    if ($gotText) { Pass "文本：接收端剪贴板内容一致" }
-    else { Fail "文本：接收端没拿到「$text」"; Write-Host (Get-Dump $B) }
 
     # ---------- 3. 文件 ----------
     $bytes = New-Object byte[] 3000000
