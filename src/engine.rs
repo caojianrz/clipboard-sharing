@@ -172,6 +172,13 @@ struct State {
     sweeping: bool,
 }
 
+/// 排查「剪贴板变了却没同步」时打开：`CLIPSHARE_DEBUG=1`。
+/// 默认关，因为正常运行时每个事件都打一行会很吵。
+fn debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CLIPSHARE_DEBUG").is_some())
+}
+
 fn human_size(v: u64) -> String {
     if v >= 1048576 {
         format!("{:.1} MB", v as f64 / 1048576.0)
@@ -281,8 +288,14 @@ impl State {
 
     fn on_clipboard_changed(&mut self) {
         let Some(content) = self.read_with_retry() else {
+            if debug() {
+                println!("[事件] 剪贴板变了，但读不出内容（可能正被清空）");
+            }
             return;
         };
+        if debug() {
+            println!("[事件] 剪贴板变了 → {}", content.kind());
+        }
         self.track_cache(&content);
 
         if self.paused || self.cfg.no_send {
@@ -352,6 +365,9 @@ impl State {
             ClipContent::Files { paths } => {
                 let entries = files::collect_entries(&paths);
                 if entries.is_empty() {
+                    // 复制了文件却什么都没发生，用户最可能的疑问就是「为什么没同步」，
+                    // 这里必须留一条线索，否则现场只有静默。
+                    println!("[跳过] 剪贴板里的文件读不出来：{}", paths.join(", "));
                     return;
                 }
                 let triples: Vec<(String, u64, bool)> = entries

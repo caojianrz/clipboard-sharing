@@ -42,6 +42,7 @@ CLIPSHARE_CACHE_MAX_MB    收件箱容量上限，默认 2048
 CLIPSHARE_GC_INTERVAL_SEC 后台清理间隔秒数，默认 300
 CLIPSHARE_HOLD_SEC        --set-text / --set-files 写完剪贴板后停留秒数
                           （Linux 的剪贴板由写入进程应答，退出即失效，脚本里必须给）
+CLIPSHARE_DEBUG=1         打印每次剪贴板事件，排查「复制了却没反应」
 ";
 
 fn main() {
