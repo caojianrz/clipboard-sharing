@@ -273,16 +273,17 @@ fn remove(dir: &Path) -> bool {
 /// 目录里最后一次「有意义的活动」：续期标记的 mtime 优先，其次目录自身 mtime。
 /// 目录 mtime 只在直接子项增删时变，所以接收中途中断的目录也能靠它兜底过期。
 fn last_use(dir: &Path) -> SystemTime {
-    let marker = fs::metadata(dir.join(MARKER))
-        .and_then(|m| m.modified())
-        .ok();
-    let dirm = fs::metadata(dir).and_then(|m| m.modified()).ok();
-    match (marker, dirm) {
-        (Some(a), Some(b)) => a.max(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => SystemTime::UNIX_EPOCH,
+    // 有续期标记就以它为准：它记的正是「最后一次被剪贴板引用」的时刻。
+    // 没有再退回目录 mtime——中断的传输没来得及写标记，只能靠它也过期。
+    //
+    // 这里刻意不用两者取最大：目录 mtime 会被「往里写文件」顶到当前时间，
+    // 一旦取最大，用户早就没在用的东西会被判成刚用过，永远清不掉。
+    if let Ok(t) = fs::metadata(dir.join(MARKER)).and_then(|m| m.modified()) {
+        return t;
     }
+    fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
 fn dir_bytes(dir: &Path) -> u64 {
@@ -320,15 +321,14 @@ mod tests {
     }
 
     fn set_age(dir: &Path, d: Duration) {
-        // 用续期标记把「上次使用时间」拉到过去：marker 优先于目录 mtime
+        // 续期标记就是「上次使用时间」，把它拨到过去即可。
+        // 注意别去动目录本身：Windows 上 File::open 打不开目录（要 backup semantics），
+        // 而 std 没暴露这个标志，所以测试里也别依赖目录 mtime。
         let marker = dir.join(MARKER);
         fs::write(&marker, b"").unwrap();
         let t = SystemTime::now() - d;
         let f = fs::File::options().write(true).open(&marker).unwrap();
         f.set_modified(t).unwrap();
-        // 目录 mtime 也一起拨回去，避免被 max() 拉高
-        let df = fs::File::open(dir).unwrap();
-        let _ = df.set_modified(t);
     }
 
     #[test]
@@ -351,6 +351,27 @@ mod tests {
         assert!(!old.exists());
         assert!(new.exists());
         assert_eq!(r.after.entries, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 中断的传输没有续期标记，只能靠目录 mtime 兜底过期。
+    /// 只在 unix 上测：Windows 改不了目录 mtime（要 backup semantics，std 没暴露）。
+    #[cfg(unix)]
+    #[test]
+    fn no_marker_falls_back_to_dir_mtime() {
+        let root = std::env::temp_dir().join(format!("cs-cache-nomark-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let half = root.join("half");
+        mk(&half, &[("a.bin", 10)]);
+        let t = SystemTime::now() - Duration::from_secs(48 * 3600);
+        fs::File::open(&half).unwrap().set_modified(t).unwrap();
+
+        let policy = Policy {
+            ttl: Duration::from_secs(24 * 3600),
+            ..Default::default()
+        };
+        let r = sweep(&root, &policy, &HashSet::new(), &[], false, false);
+        assert_eq!(r.removed, 1, "没标记的旧目录应该按目录 mtime 过期");
         let _ = fs::remove_dir_all(&root);
     }
 

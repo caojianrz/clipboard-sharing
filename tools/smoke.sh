@@ -111,6 +111,12 @@ WANT=$(sha_of "$SRC/big.bin")
 CLIPSHARE_HOLD_SEC=40 "$BIN" --set-files "$SRC" >"$WORK/files.log" 2>&1 &
 PIDS="$PIDS $!"
 
+# 关键诊断：写完 2 秒后，从发送端的视角回读一次剪贴板。
+# 如果这里就没有文件，说明是「写进去的东西别人读不到」（X11 目标类型/owner 进程的问题），
+# 而不是引擎没发。
+sleep 2
+CLIPSHARE_HOME="$A" "$BIN" --dump >"$WORK/files-dump.txt" 2>&1
+
 # 等收件端打出完成信号再校验：目录和文件是边传边建的，
 # 只看文件是否存在会拿到半截内容，哈希必然对不上。
 done_marker() { grep -q "个文件已复制到剪贴板" "$WORK/b.log"; }
@@ -136,8 +142,13 @@ if wait_for "文件传输完成" 60 done_marker; then
         fail "文件：子目录里的 n.txt 丢了"
     fi
 else
-    fail "文件：60 秒内没传完，日志 $WORK/files.log"
-    tail -20 "$WORK/b.log"
+    fail "文件：60 秒内没传完"
+    echo "----- 发送端写入 2 秒后的剪贴板（应为 Files 列表）-----"
+    cat "$WORK/files-dump.txt"
+    echo "----- 发送端日志 -----"
+    tail -15 "$WORK/a.log"
+    echo "----- 接收端日志 -----"
+    tail -15 "$WORK/b.log"
 fi
 
 # ---------- 4. 缓存行 ----------
