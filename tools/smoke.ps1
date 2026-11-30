@@ -3,13 +3,15 @@
 #   powershell -ExecutionPolicy Bypass -File tools\smoke.ps1
 #   powershell -File tools\smoke.ps1 -Bin C:\path\to\clipshare.exe
 #
-# 需要交互桌面会话，服务/无头会话里剪贴板不可用（CI 的服务化 runner 就是这种情况）。
+# 需要交互桌面会话。注意别用 $home 之类的自动变量当参数名——那是只读的，
+# 一撞上就直接报错。
 
 param(
     [string]$Bin = "target\debug\clipshare.exe"
 )
 
-$ErrorActionPreference = "Continue"
+# Stop 是关键：脚本自己出 bug 时必须炸出来，绝不能一路「全部通过」蒙混过去
+$ErrorActionPreference = "Stop"
 
 if (-not (Test-Path $Bin)) {
     Write-Host "找不到可执行文件：$Bin"
@@ -18,7 +20,7 @@ if (-not (Test-Path $Bin)) {
 }
 $Bin = (Resolve-Path $Bin).Path
 
-$work = Join-Path $env:TEMP ("clipshare-smoke-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+$work = Join-Path ([IO.Path]::GetTempPath()) ("clipshare-smoke-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 $A = Join-Path $work "a"
 $B = Join-Path $work "b"
 $SRC = Join-Path $work "src"
@@ -26,29 +28,38 @@ New-Item -ItemType Directory -Force -Path $A, $B, $SRC, (Join-Path $SRC "sub") |
 
 $procs = @()
 $script:failed = 0
+$script:checks = 0
 
-function Pass($msg) { Write-Host "  ok    $msg" }
-function Fail($msg) { Write-Host "  FAIL  $msg"; $script:failed = 1 }
+function Pass($msg) { $script:checks++; Write-Host "  ok    $msg" }
+function Fail($msg) { $script:checks++; $script:failed = 1; Write-Host "  FAIL  $msg" }
 
 # 等日志里出现某段文字，避免写死 sleep
-function Wait-Log([string]$path, [string]$pattern, [int]$seconds) {
-    for ($i = 0; $i -lt $seconds; $i++) {
-        if ((Test-Path $path) -and (Select-String -Path $path -Pattern $pattern -Quiet)) { return $true }
+function Wait-Log([string]$Path, [string]$Pattern, [int]$Seconds) {
+    for ($i = 0; $i -lt $Seconds; $i++) {
+        if ((Test-Path $Path) -and (Select-String -Path $Path -Pattern $Pattern -Quiet -Encoding utf8)) {
+            return $true
+        }
         Start-Sleep -Seconds 1
     }
     return $false
 }
 
-function Start-Peer([string]$name, [string]$home, [string]$log, [switch]$NoSend) {
-    $env:CLIPSHARE_HOME = $home
-    $env:CLIPSHARE_NAME = $name
+function Start-Peer([string]$Name, [string]$ClipHome, [string]$Log, [switch]$NoSend) {
+    $env:CLIPSHARE_HOME = $ClipHome
+    $env:CLIPSHARE_NAME = $Name
     $env:CLIPSHARE_AUTO_PAIR = "1"
     $env:CLIPSHARE_AUTO_ACCEPT_MB = "500"
-    if ($NoSend) { $env:CLIPSHARE_NO_SEND = "1" } else { Remove-Item Env:CLIPSHARE_NO_SEND -ErrorAction SilentlyContinue }
-    $p = Start-Process -FilePath $Bin -ArgumentList "--headless" -RedirectStandardOutput $log `
-        -RedirectStandardError "$log.err" -NoNewWindow -PassThru
+    if ($NoSend) { $env:CLIPSHARE_NO_SEND = "1" }
+    else { Remove-Item Env:CLIPSHARE_NO_SEND -ErrorAction SilentlyContinue }
+    $p = Start-Process -FilePath $Bin -ArgumentList "--headless" `
+        -RedirectStandardOutput $Log -RedirectStandardError "$Log.err" -NoNewWindow -PassThru
     $script:procs += $p
     return $p
+}
+
+function Get-Dump([string]$ClipHome) {
+    $env:CLIPSHARE_HOME = $ClipHome
+    return (& $Bin --dump 2>&1 | Out-String)
 }
 
 try {
@@ -64,71 +75,80 @@ try {
     $bLog = Join-Path $work "b.log"
 
     # ---------- 1. 发现与配对 ----------
-    if (Wait-Log $aLog "当前在线 1" 20) {
+    if (Wait-Log $aLog "当前在线 1" 25) {
         Pass "发现：发送端看到 1 台设备"
     } else {
-        Fail "发现：20 秒内没看到对端"
-        Get-Content $aLog -ErrorAction SilentlyContinue | Select-Object -Last 20
-        exit 1
+        Fail "发现：25 秒内没看到对端"
+        Get-Content $aLog -ErrorAction SilentlyContinue | Select-Object -Last 15
+        throw "发现阶段失败，后面没有意义"
     }
 
     # ---------- 2. 文本 ----------
-    $text = "smoke-text-$([guid]::NewGuid().ToString('N').Substring(0,8))"
-    $env:CLIPSHARE_HOLD_SEC = "25"
+    $text = "smoke-text-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    $env:CLIPSHARE_HOLD_SEC = "30"
     $setter = Start-Process -FilePath $Bin -ArgumentList "--set-text", $text -NoNewWindow -PassThru
     $script:procs += $setter
 
-    $deadline = (Get-Date).AddSeconds(20)
+    $deadline = (Get-Date).AddSeconds(25)
     $gotText = $false
     while ((Get-Date) -lt $deadline) {
-        $dump = (& $Bin --dump 2>&1 | Out-String)
-        if ($dump.Contains($text)) { $gotText = $true; break }
+        if ((Get-Dump $B).Contains($text)) { $gotText = $true; break }
         Start-Sleep -Seconds 1
     }
-    if ($gotText) {
-        Pass "文本：接收端剪贴板内容一致"
-    } else {
-        Fail "文本：接收端没拿到「$text」"
-        & $Bin --dump
-    }
+    if ($gotText) { Pass "文本：接收端剪贴板内容一致" }
+    else { Fail "文本：接收端没拿到「$text」"; Write-Host (Get-Dump $B) }
 
     # ---------- 3. 文件 ----------
     $bytes = New-Object byte[] 3000000
     (New-Object Random).NextBytes($bytes)
     [IO.File]::WriteAllBytes((Join-Path $SRC "big.bin"), $bytes)
+    $small = New-Object byte[] 20000
+    (New-Object Random).NextBytes($small)
+    [IO.File]::WriteAllBytes((Join-Path $SRC "small.bin"), $small)
     Set-Content -Path (Join-Path $SRC "sub\note.txt") -Value "nested" -NoNewline
 
     $want = (Get-FileHash (Join-Path $SRC "big.bin") -Algorithm SHA256).Hash
 
-    $env:CLIPSHARE_HOLD_SEC = "40"
+    $env:CLIPSHARE_HOLD_SEC = "60"
     $files = Start-Process -FilePath $Bin -ArgumentList "--set-files", $SRC -NoNewWindow -PassThru
     $script:procs += $files
 
-    if (Wait-Log $bLog "已复制到剪贴板" 60) {
-        $recv = Get-ChildItem -Path (Join-Path $B "inbox") -Recurse -Filter "big.bin" -File | Select-Object -First 1
+    Start-Sleep -Seconds 2
+    $dumpFiles = Get-Dump $A
+
+    if (Wait-Log $bLog "已复制到剪贴板" 75) {
+        $recv = Get-ChildItem -Path (Join-Path $B "inbox") -Recurse -Filter "big.bin" -File -ErrorAction SilentlyContinue |
+                Select-Object -First 1
         if ($recv) {
             $got = (Get-FileHash $recv.FullName -Algorithm SHA256).Hash
             if ($got -eq $want) { Pass "文件：big.bin 3 MB sha256 一致" }
             else { Fail "文件：big.bin 校验不符`n  期望 $want`n  实际 $got" }
-        } else {
-            Fail "文件：收件箱里找不到 big.bin"
-        }
-        $n = (Get-ChildItem -Path (Join-Path $B "inbox") -Recurse -File |
-              Where-Object { $_.Name -ne ".clipshare-used" }).Count
-        if ($n -ge 2) { Pass "文件：收到 $n 个文件（含子目录）" } else { Fail "文件：只收到 $n 个" }
-        if (Get-ChildItem -Path (Join-Path $B "inbox") -Recurse -Filter "note.txt" -File) {
+        } else { Fail "文件：收件箱里找不到 big.bin" }
+
+        $n = @(Get-ChildItem -Path (Join-Path $B "inbox") -Recurse -File -ErrorAction SilentlyContinue |
+               Where-Object { $_.Name -ne ".clipshare-used" }).Count
+        if ($n -ge 3) { Pass "文件：收到 $n 个文件（含子目录）" } else { Fail "文件：只收到 $n 个，期望 3 个" }
+
+        if (Get-ChildItem -Path (Join-Path $B "inbox") -Recurse -Filter "note.txt" -File -ErrorAction SilentlyContinue) {
             Pass "文件：子目录结构保留"
-        } else {
-            Fail "文件：子目录里的 note.txt 丢了"
-        }
+        } else { Fail "文件：子目录里的 note.txt 丢了" }
     } else {
-        Fail "文件：60 秒内没传完"
-        Get-Content $bLog -ErrorAction SilentlyContinue | Select-Object -Last 20
+        Fail "文件：75 秒内没传完"
+        Write-Host "----- 发送端写入 2 秒后的剪贴板（应为文件列表）-----"
+        Write-Host $dumpFiles
+        Write-Host "----- 发送端日志 -----"
+        Get-Content $aLog -ErrorAction SilentlyContinue | Select-Object -Last 12
+        Write-Host "----- 接收端日志 -----"
+        Get-Content $bLog -ErrorAction SilentlyContinue | Select-Object -Last 12
     }
 
     # ---------- 4. 缓存 ----------
+    $env:CLIPSHARE_HOME = $B
     $gc = (& $Bin --gc --dry 2>&1 | Out-String)
-    if ($gc.Contains("收件箱")) { Pass "缓存：--gc --dry 正常" } else { Fail "缓存：--gc 输出异常"; Write-Host $gc }
+    if ($gc.Contains("收件箱")) { Pass "缓存：--gc --dry 正常" }
+    else { Fail "缓存：--gc 输出异常"; Write-Host $gc }
+} catch {
+    Fail "脚本异常：$($_.Exception.Message)"
 } finally {
     foreach ($p in $script:procs) {
         if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
@@ -139,4 +159,10 @@ try {
 }
 
 Write-Host ""
-if ($script:failed -eq 0) { Write-Host "全部通过"; exit 0 } else { Write-Host "有失败项"; exit 1 }
+# 检查项数量对不上就说明脚本中途跳过了，不能报通过
+if ($script:failed -eq 0 -and $script:checks -ge 6) {
+    Write-Host "全部通过"
+    exit 0
+}
+Write-Host "失败（跑了 $($script:checks) 项，预期 6 项）"
+exit 1

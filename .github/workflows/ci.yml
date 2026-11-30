@@ -42,11 +42,8 @@ jobs:
         if: runner.os == 'macOS'
         run: bash tools/smoke.sh
 
-      # Windows 托管 runner 是服务化会话，剪贴板 API 可能打不开。
-      # 能跑就跑，跑不了不拦发布，真正的 Windows 验证在真机上做。
       - name: 双实例冒烟（Windows）
         if: runner.os == 'Windows'
-        continue-on-error: true
         shell: pwsh
         run: pwsh -File tools/smoke.ps1
 
