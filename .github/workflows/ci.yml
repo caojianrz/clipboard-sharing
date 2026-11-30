@@ -1,0 +1,77 @@
+name: ci
+
+# 用 GitHub 的机器跑 Windows / Linux 的真实二进制。
+# 引擎（不含界面）在三平台上真跑一遍：发现、配对、文本、文件、缓存。
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  engine:
+    name: 引擎 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: engine-${{ matrix.os }}
+
+      # 关掉 gui 特性就不需要 webkit/GTK，Linux 上省掉一堆系统依赖
+      - name: 编译引擎
+        run: cargo build --no-default-features
+
+      - name: 单元测试
+        run: cargo test --no-default-features
+
+      - name: 双实例冒烟（Linux，虚拟 X）
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          xvfb-run -a bash tools/smoke.sh
+
+      - name: 双实例冒烟（macOS）
+        if: runner.os == 'macOS'
+        run: bash tools/smoke.sh
+
+      # Windows 托管 runner 是服务化会话，剪贴板 API 可能打不开。
+      # 能跑就跑，跑不了不拦发布，真正的 Windows 验证在真机上做。
+      - name: 双实例冒烟（Windows）
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: pwsh -File tools/smoke.ps1
+
+  gui:
+    name: 界面 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gui-${{ matrix.os }}
+
+      - name: 装 Tauri 依赖（Linux）
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: 编译托盘版本
+        run: cargo build

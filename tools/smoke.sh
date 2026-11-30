@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# 双实例冒烟测试：同一台机器上跑一收一发，验证「发现 → 配对 → 文本 → 文件」整条链路。
+#
+#   tools/smoke.sh                      # 用 target/debug/clipshare
+#   tools/smoke.sh path/to/clipshare    # 用别的二进制（比如 --release 产物）
+#   KEEP=1 tools/smoke.sh               # 保留临时目录和日志，失败时排查用
+#
+# 只依赖 bash 和 coreutils；不需要第二台机器。
+# Linux 上必须有可用的 X11/Wayland 会话（CI 里用 xvfb-run 包一层）。
+set -u
+
+BIN=${1:-target/debug/clipshare}
+if [ ! -x "$BIN" ]; then
+    echo "找不到可执行文件：$BIN" >&2
+    echo "先编译：cargo build --no-default-features" >&2
+    exit 1
+fi
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/clipshare-smoke.XXXXXX")
+A="$WORK/a"   # 发送端
+B="$WORK/b"   # 接收端
+SRC="$WORK/src"
+mkdir -p "$A" "$B" "$SRC"
+
+PIDS=""
+cleanup() {
+    for p in $PIDS; do kill "$p" 2>/dev/null; done
+    wait 2>/dev/null
+    if [ "${KEEP:-0}" = "1" ]; then
+        echo "临时目录保留在 $WORK"
+    else
+        rm -rf "$WORK"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+FAILED=0
+pass() { printf '  ok    %s\n' "$1"; }
+fail() { printf '  FAIL  %s\n' "$1"; FAILED=1; }
+
+# 轮询等待，避免写死 sleep 导致 CI 上偶发失败
+wait_for() {
+    local desc=$1 limit=$2; shift 2
+    local i=0
+    while [ "$i" -lt "$limit" ]; do
+        if "$@" >/dev/null 2>&1; then return 0; fi
+        sleep 1
+        i=$((i + 1))
+    done
+    echo "  超时（${limit}s）：$desc" >&2
+    return 1
+}
+
+sha_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    else
+        shasum -a 256 "$1" | cut -d' ' -f1
+    fi
+}
+
+echo "二进制  $BIN"
+echo "工作区  $WORK"
+echo
+
+# ---------- 起两个实例 ----------
+CLIPSHARE_HOME="$B" CLIPSHARE_NAME=接收端 CLIPSHARE_NO_SEND=1 \
+CLIPSHARE_AUTO_PAIR=1 CLIPSHARE_AUTO_ACCEPT_MB=500 \
+    "$BIN" --headless >"$WORK/b.log" 2>&1 &
+PIDS="$PIDS $!"
+
+sleep 1
+
+CLIPSHARE_HOME="$A" CLIPSHARE_NAME=发送端 \
+CLIPSHARE_AUTO_PAIR=1 CLIPSHARE_AUTO_ACCEPT_MB=500 \
+    "$BIN" --headless >"$WORK/a.log" 2>&1 &
+PIDS="$PIDS $!"
+
+# ---------- 1. 发现与配对 ----------
+if wait_for "两端互相发现" 20 grep -q "\[设备\] 当前在线 1" "$WORK/a.log"; then
+    pass "发现：发送端看到 1 台设备"
+else
+    fail "发现：20 秒内没看到对端，日志 $WORK/a.log"
+    echo "----- a.log -----"; cat "$WORK/a.log"
+    echo "----- b.log -----"; cat "$WORK/b.log"
+    exit 1
+fi
+
+# ---------- 2. 文本 ----------
+TEXT="smoke-text-$$-$(date +%s)"
+# HOLD 是为了让写剪贴板的进程活到对端读完（X11 的剪贴板由 owner 进程应答）
+CLIPSHARE_HOLD_SEC=25 "$BIN" --set-text "$TEXT" >"$WORK/set.log" 2>&1 &
+PIDS="$PIDS $!"
+
+if wait_for "接收端拿到文本" 20 sh -c "CLIPSHARE_HOME='$B' '$BIN' --dump | grep -qF '$TEXT'"; then
+    pass "文本：接收端剪贴板内容一致"
+else
+    fail "文本：接收端没拿到「$TEXT」"
+    echo "----- 接收端 dump -----"
+    CLIPSHARE_HOME="$B" "$BIN" --dump
+    echo "----- b.log -----"; tail -20 "$WORK/b.log"
+fi
+
+# ---------- 3. 文件 ----------
+head -c 20000 /dev/urandom >"$SRC/小文件.bin"
+head -c 3000000 /dev/urandom >"$SRC/big.bin"
+mkdir -p "$SRC/子目录" && echo nested >"$SRC/子目录/n.txt"
+WANT=$(sha_of "$SRC/big.bin")
+
+CLIPSHARE_HOLD_SEC=40 "$BIN" --set-files "$SRC" >"$WORK/files.log" 2>&1 &
+PIDS="$PIDS $!"
+
+# 等收件端打出完成信号再校验：目录和文件是边传边建的，
+# 只看文件是否存在会拿到半截内容，哈希必然对不上。
+done_marker() { grep -q "个文件已复制到剪贴板" "$WORK/b.log"; }
+if wait_for "文件传输完成" 60 done_marker; then
+    GOT=$(sha_of "$(find "$B/inbox" -name big.bin -type f | head -1)")
+    if [ "$WANT" = "$GOT" ]; then
+        pass "文件：big.bin 3 MB sha256 一致"
+    else
+        fail "文件：big.bin 校验不符"
+        echo "  期望 $WANT"
+        echo "  实际 $GOT"
+    fi
+    N=$(find "$B/inbox" -type f ! -name '.clipshare-used' | wc -l | tr -d ' ')
+    if [ "$N" -ge 3 ]; then
+        pass "文件：收到 $N 个文件（含子目录）"
+    else
+        fail "文件：只收到 $N 个，期望 3 个"
+        find "$B/inbox" -type f
+    fi
+    if find "$B/inbox" -name "n.txt" -type f | grep -q .; then
+        pass "文件：子目录结构保留"
+    else
+        fail "文件：子目录里的 n.txt 丢了"
+    fi
+else
+    fail "文件：60 秒内没传完，日志 $WORK/files.log"
+    tail -20 "$WORK/b.log"
+fi
+
+# ---------- 4. 缓存行 ----------
+CLIPSHARE_HOME="$B" "$BIN" --gc --dry >"$WORK/gc.log" 2>&1
+if grep -q "收件箱" "$WORK/gc.log"; then
+    pass "缓存：--gc --dry 正常（$(grep '清理前' "$WORK/gc.log" | tr -s ' ')）"
+else
+    fail "缓存：--gc 输出异常"
+    cat "$WORK/gc.log"
+fi
+
+echo
+if [ "$FAILED" = "0" ]; then
+    echo "全部通过"
+else
+    echo "有失败项，加 KEEP=1 重跑可保留日志"
+fi
+exit "$FAILED"

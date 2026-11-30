@@ -13,7 +13,7 @@ import zlib
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "icons")
 
 
-def write_png(path, w, h, rgba):
+def png_bytes(w, h, rgba):
     raw = b"".join(b"\x00" + bytes(rgba[y * w * 4 : (y + 1) * w * 4]) for y in range(h))
 
     def chunk(tag, data):
@@ -28,8 +28,35 @@ def write_png(path, w, h, rgba):
     png += chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
     png += chunk(b"IDAT", zlib.compress(raw, 9))
     png += chunk(b"IEND", b"")
+    return png
+
+
+def write_png(path, w, h, rgba):
     with open(path, "wb") as f:
-        f.write(png)
+        f.write(png_bytes(w, h, rgba))
+
+
+def write_ico(path, sizes):
+    """Windows 图标。每个尺寸直接塞 PNG（Vista 起支持），省掉 BMP 那套调色板。
+
+    tauri-build 在 Windows 上会把 icons/icon.ico 编进 exe 资源，
+    缺这个文件 `cargo build` 直接失败。
+    """
+    blobs = [(s, png_bytes(s, s, make_icon(s))) for s in sizes]
+    header = struct.pack("<HHH", 0, 1, len(blobs))
+    offset = 6 + 16 * len(blobs)
+    entries = b""
+    data = b""
+    for size, blob in blobs:
+        dim = 0 if size >= 256 else size  # 256 在 ICO 里记作 0
+        entries += struct.pack(
+            "<BBBBHHII", dim, dim, 0, 0, 1, 32, len(blob), offset
+        )
+        offset += len(blob)
+        data += blob
+    with open(path, "wb") as f:
+        f.write(header + entries + data)
+
 
 
 def round_rect(x, y, cx, cy, hw, hh, r):
@@ -146,6 +173,9 @@ def main():
         write_png(os.path.join(OUT, name), size, size, make_icon(size, mono))
         # Windows 托盘要彩色小图，Linux 亦然；单独再出一份
         print("wrote", os.path.join(OUT, name))
+
+    write_ico(os.path.join(OUT, "icon.ico"), [16, 24, 32, 48, 64, 128, 256])
+    print("wrote", os.path.join(OUT, "icon.ico"))
 
 
 if __name__ == "__main__":

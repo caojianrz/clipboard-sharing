@@ -1,3 +1,4 @@
+#[cfg(feature = "gui")]
 mod app;
 mod cache;
 mod channel;
@@ -39,6 +40,8 @@ CLIPSHARE_SHOW=1          启动时强制显示窗口
 CLIPSHARE_CACHE_TTL_HOURS 收件箱保留小时数，默认 24
 CLIPSHARE_CACHE_MAX_MB    收件箱容量上限，默认 2048
 CLIPSHARE_GC_INTERVAL_SEC 后台清理间隔秒数，默认 300
+CLIPSHARE_HOLD_SEC        --set-text / --set-files 写完剪贴板后停留秒数
+                          （Linux 的剪贴板由写入进程应答，退出即失效，脚本里必须给）
 ";
 
 fn main() {
@@ -59,6 +62,7 @@ fn main() {
             let ctx = platform::new_ctx().expect("剪贴板不可用");
             platform::write_content(&ctx, &ClipContent::Text { text }).expect("写入失败");
             println!("已放入文本");
+            hold(0);
             return;
         }
         Some("--set-files") => {
@@ -79,9 +83,18 @@ fn main() {
         _ => {}
     }
 
-    if let Err(e) = app::run() {
-        eprintln!("启动失败: {e:#}");
-        std::process::exit(1);
+    // 无参数 = 起托盘。没编 GUI 的构建（CI 里的引擎测试）走到这里说明用错了。
+    #[cfg(feature = "gui")]
+    {
+        if let Err(e) = app::run() {
+            eprintln!("启动失败: {e:#}");
+            std::process::exit(1);
+        }
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        eprintln!("这个构建没有图形界面，请用 --headless 或 --gc 等命令行模式");
+        std::process::exit(2);
     }
 }
 
@@ -176,8 +189,23 @@ fn set_files(paths: &[String]) {
     let ctx = platform::new_ctx().expect("剪贴板不可用");
     platform::write_content(&ctx, &ClipContent::Files { paths }).expect("写入失败");
     println!("已把 {} 个路径放进剪贴板", n);
-    // macOS 的 pasteboard 数据由写入方进程持有，进程一退出内容就失效，
-    // 所以这里要停留一会儿，让其他实例有机会读到。
-    println!("保持 15 秒后退出…");
-    thread::sleep(Duration::from_secs(15));
+    hold(15);
+}
+
+/// 写完剪贴板后停留一会儿。
+///
+/// 这一条是为了 Linux：X11 的剪贴板内容由「owner 进程」应答请求，
+/// 写入方一退出，内容立刻变空（Windows 会把数据拷进系统剪贴板，不受影响；
+/// macOS 的 pasteboard 同样由写入方持有）。所以模拟一次复制必须保持进程存活，
+/// 否则 `--set-text` 在 Linux 上等于什么都没做。
+fn hold(default_secs: u64) {
+    let secs = std::env::var("CLIPSHARE_HOLD_SEC")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default_secs);
+    if secs == 0 {
+        return;
+    }
+    println!("保持 {} 秒后退出…", secs);
+    thread::sleep(Duration::from_secs(secs));
 }
