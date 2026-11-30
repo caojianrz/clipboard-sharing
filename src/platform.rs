@@ -6,6 +6,7 @@ use clipboard_rs::{
 };
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 
@@ -39,12 +40,8 @@ pub fn new_ctx() -> Result<ClipboardContext> {
 /// 文件优先，因为「用户复制了一个文件」的意图必须保留成文件语义，
 /// 否则粘到资源管理器里会变成一串文字。
 pub fn read_current(ctx: &ClipboardContext) -> Option<ClipContent> {
-    if let Ok(paths) = ctx.get_files() {
-        if !paths.is_empty() {
-            return Some(ClipContent::Files {
-                paths: paths.iter().map(|p| normalize_path(p)).collect(),
-            });
-        }
+    if let Some(paths) = files_now(ctx) {
+        return Some(ClipContent::Files { paths });
     }
     if let Ok(img) = ctx.get_image() {
         if let Ok(png) = img.to_png() {
@@ -57,11 +54,59 @@ pub fn read_current(ctx: &ClipboardContext) -> Option<ClipContent> {
         }
     }
     if let Ok(text) = ctx.get_text() {
+        // 复制文件时，剪贴板里通常同时有一份「路径列表」的纯文本兜底目标。
+        // 如果读文件列表正好抢在对方写完之前（X11 要现问现答，macOS 要等 pasteboard 就绪），
+        // 这里就会看到那串路径文本。此时绝不能当成文本发出去——对端收到的会是一行路径文字，
+        // 而不是文件。宁可多等一会儿重试，也不降级。
+        if looks_like_paths(&text) {
+            for _ in 0..3 {
+                thread::sleep(Duration::from_millis(80));
+                if let Some(paths) = files_now(ctx) {
+                    return Some(ClipContent::Files { paths });
+                }
+            }
+            let paths: Vec<String> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(normalize_path)
+                .collect();
+            if !paths.is_empty() {
+                return Some(ClipContent::Files { paths });
+            }
+        }
         if !text.is_empty() {
             return Some(ClipContent::Text { text });
         }
     }
     None
+}
+
+fn files_now(ctx: &ClipboardContext) -> Option<Vec<String>> {
+    match ctx.get_files() {
+        Ok(paths) if !paths.is_empty() => Some(paths.iter().map(|p| normalize_path(p)).collect()),
+        _ => None,
+    }
+}
+
+/// 这段文本是不是「一批文件路径」。要求每一行都像路径，且不能是空串——
+/// 普通文字（哪怕只有一行）不会满足，避免把正常文本误判成文件。
+fn looks_like_paths(text: &str) -> bool {
+    let mut any = false;
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        any = true;
+        let b = line.as_bytes();
+        let ok =
+            line.starts_with("file://") || line.starts_with('/') || (b.len() > 2 && b[1] == b':'); // C:\... / C:/...
+        if !ok {
+            return false;
+        }
+    }
+    any
 }
 
 /// 只读文件列表，供缓存清理判断「剪贴板现在还引用着哪些路径」。
@@ -152,6 +197,23 @@ mod tests {
             normalize_path("file:///tmp/%E4%B8%AD%E6%96%87.txt"),
             "/tmp/中文.txt"
         );
+    }
+
+    #[test]
+    fn path_lists_are_recognised() {
+        // 复制文件时剪贴板里的兜底文本就是这些形状
+        assert!(looks_like_paths("/tmp/a/b.txt"));
+        assert!(looks_like_paths("file:///tmp/a%20b.txt"));
+        assert!(looks_like_paths("/tmp/a\n/tmp/b\r\n# 注释行\n"));
+        assert!(looks_like_paths("C:\\Users\\me\\a.txt"));
+    }
+
+    #[test]
+    fn ordinary_text_is_not_mistaken_for_paths() {
+        assert!(!looks_like_paths("把这段 SQL 里的 order_id 改成 uuid"));
+        assert!(!looks_like_paths("/tmp/a\n这一行是说明文字"));
+        assert!(!looks_like_paths(""));
+        assert!(!looks_like_paths("\n\n"));
     }
 
     #[test]
