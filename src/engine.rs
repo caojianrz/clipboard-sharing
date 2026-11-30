@@ -12,7 +12,7 @@ use crate::proto::{FileEntry, Msg};
 use crate::ui::{CacheInfo, EntryInfo, HistoryItem, OfferInfo, Progress, StateInfo, Ui};
 
 use anyhow::Result;
-use clipboard_rs::ClipboardContext;
+use clipboard_rs::{Clipboard, ClipboardContext};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
@@ -170,6 +170,8 @@ struct State {
     cache: cache::Policy,
     last_sweep: Instant,
     sweeping: bool,
+    /// 上一次兜底轮询剪贴板文本的时间
+    last_poll: Instant,
 }
 
 /// 排查「剪贴板变了却没同步」时打开：`CLIPSHARE_DEBUG=1`。
@@ -302,28 +304,7 @@ impl State {
             return;
         }
         match content {
-            ClipContent::Text { text } => {
-                let hash = crate::clip::sha256_hex(text.as_bytes());
-                if self.is_echo(&hash) {
-                    return;
-                }
-                let bytes = text.len();
-                self.last_hash = Some(hash.clone());
-                println!("[发出] 文本 {} 字节", bytes);
-                self.ui.history(HistoryItem {
-                    id: crate::clip::new_id("h"),
-                    kind: "text".into(),
-                    dir: "out".into(),
-                    title: preview(&text),
-                    meta: format!("{} 字符", text.chars().count()),
-                    ts: now_ms(),
-                });
-                self.broadcast(&Msg::Text {
-                    id: crate::clip::new_id("clip"),
-                    hash,
-                    text,
-                });
-            }
+            ClipContent::Text { text } => self.send_text(text),
             ClipContent::Image { png, width, height } => {
                 let hash = crate::clip::sha256_hex(&png);
                 if self.is_echo(&hash) {
@@ -409,6 +390,44 @@ impl State {
                     total,
                     entries: entries.into_iter().map(|(e, _)| e).collect(),
                 });
+            }
+        }
+    }
+
+    /// 发送一段文本。`is_echo` 保证同内容只发一次——系统回调与兜底轮询会看到同一个值两次。
+    fn send_text(&mut self, text: String) {
+        let hash = crate::clip::sha256_hex(text.as_bytes());
+        if self.is_echo(&hash) {
+            return;
+        }
+        let bytes = text.len();
+        self.last_hash = Some(hash.clone());
+        println!("[发出] 文本 {} 字节", bytes);
+        self.ui.history(HistoryItem {
+            id: crate::clip::new_id("h"),
+            kind: "text".into(),
+            dir: "out".into(),
+            title: preview(&text),
+            meta: format!("{} 字符", text.chars().count()),
+            ts: now_ms(),
+        });
+        self.broadcast(&Msg::Text {
+            id: crate::clip::new_id("clip"),
+            hash,
+            text,
+        });
+    }
+
+    /// 剪贴板监听会漏事件（macOS 上实测：文件变更收到了，紧接着的文本变更却没有回调）。
+    /// 每 2 秒补一次「只读文本」的轮询兜底：文本读取很便宜，不碰图片就没有解码开销。
+    /// 路径串跳过——那是复制文件时剪贴板里的兜底形态，交给文件那条链处理。
+    fn poll_text(&mut self) {
+        if self.paused || self.cfg.no_send {
+            return;
+        }
+        if let Ok(text) = self.ctx.get_text() {
+            if !text.is_empty() && !crate::platform::looks_like_paths(&text) {
+                self.send_text(text);
             }
         }
     }
@@ -904,6 +923,7 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
             cache: cache::Policy::from_env(),
             last_sweep: Instant::now(),
             sweeping: false,
+            last_poll: Instant::now(),
         };
         state.prime();
         // 先把上次运行留下的占用报上去，面板一打开就有数字
@@ -1007,6 +1027,13 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
                     } else if !state.paused && p {
                         state.paused = true;
                         state.ui.toast("warn", "已暂停同步");
+                    }
+
+                    // 监听漏事件的兜底：只在没收到回调时才有意义，所以按 2 秒节流
+                    let now = Instant::now();
+                    if now.duration_since(state.last_poll) >= Duration::from_secs(2) {
+                        state.last_poll = now;
+                        state.poll_text();
                     }
 
                     // 清理放到独立线程：扫几万个文件也不该让主循环卡住。

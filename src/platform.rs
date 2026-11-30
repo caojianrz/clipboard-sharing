@@ -91,7 +91,7 @@ fn files_now(ctx: &ClipboardContext) -> Option<Vec<String>> {
 
 /// 这段文本是不是「一批文件路径」。要求每一行都像路径，且不能是空串——
 /// 普通文字（哪怕只有一行）不会满足，避免把正常文本误判成文件。
-fn looks_like_paths(text: &str) -> bool {
+pub(crate) fn looks_like_paths(text: &str) -> bool {
     let mut any = false;
     for line in text
         .lines()
