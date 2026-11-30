@@ -98,7 +98,9 @@ got_text() { grep -qF "$TEXT" "$WORK/b.log"; }
 if wait_for "接收端记下这条文本" 25 got_text; then
     pass "文本：接收端收到并记入历史"
 else
-    fail "文本：接收端没收到「$TEXT」"
+    # 变量后面紧跟中文必须加花括号：UTF-8 locale 下 bash 会把「」当成变量名的一部分，
+    # 报 TEXT…: unbound variable，把真正的失败原因盖掉
+    fail "文本：接收端没收到「${TEXT}」"
     echo "----- 发送端日志 -----"
     tail -12 "$WORK/a.log"
     echo "----- 接收端日志 -----"
