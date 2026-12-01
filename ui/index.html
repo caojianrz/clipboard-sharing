@@ -126,12 +126,32 @@
         flex-direction: column;
         gap: 12px;
       }
-      main::-webkit-scrollbar {
-        width: 8px;
+      /* 卡片不许被压缩。
+         main 是 flex 列，子项默认 flex-shrink:1——内容一多，浏览器不会让 main 滚动，
+         而是把每张卡片压扁；卡片又是 overflow:hidden，于是列表下半截和「启动时自动重连」
+         那一行直接被裁掉，看起来就是「没有滚动条」。 */
+      main > * {
+        flex: 0 0 auto;
       }
-      main::-webkit-scrollbar-thumb {
-        background: rgba(128, 128, 128, 0.28);
+      /* 可见的滚动条：macOS 默认是浮层滚动条，不滚动时完全不占位也不显形，
+         面板这种小窗口里很容易让人以为到底了。显式画出来。 */
+      main::-webkit-scrollbar,
+      #history::-webkit-scrollbar,
+      #devices::-webkit-scrollbar {
+        width: 9px;
+      }
+      main::-webkit-scrollbar-thumb,
+      #history::-webkit-scrollbar-thumb,
+      #devices::-webkit-scrollbar-thumb {
+        background: rgba(128, 128, 128, 0.34);
         border-radius: 4px;
+        border: 2px solid transparent;
+        background-clip: content-box;
+      }
+      main::-webkit-scrollbar-thumb:hover,
+      #history::-webkit-scrollbar-thumb:hover,
+      #devices::-webkit-scrollbar-thumb:hover {
+        background: rgba(128, 128, 128, 0.5);
         border: 2px solid transparent;
         background-clip: content-box;
       }
@@ -156,6 +176,26 @@
         font-weight: 600;
         text-transform: none;
         letter-spacing: 0;
+      }
+
+      /* 设备多的时候列表自己滚，别把下面的「启动时自动重连」挤出可视区 */
+      #devices {
+        max-height: 186px;
+        overflow-y: auto;
+      }
+      /* 同步记录吃掉剩下的高度：面板高度固定，让列表自己在卡片里滚，
+         而不是把整页撑长——那样底下的缓存信息会被顶出可视区。
+         用 flex 分配而不是写死 vh：窗口一拉高，列表跟着变高。 */
+      .card.grow {
+        flex: 1 1 auto;
+        min-height: 104px;
+        display: flex;
+        flex-direction: column;
+      }
+      .card.grow #history {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
       }
 
       .peer {
@@ -699,7 +739,7 @@
 
         <section id="transfers"></section>
 
-        <section class="card">
+        <section class="card grow">
           <div class="card-head"><span>同步记录</span><span class="count" id="histCount"></span></div>
           <div id="history"></div>
         </section>
