@@ -277,9 +277,15 @@ pub fn run() -> anyhow::Result<()> {
         // macOS：窗口被关掉后会收进托盘，之后再点 Dock 图标或从访达「打开」，
         // 系统只会发 Reopen 事件，不处理的话就是「应用活着，但怎么点都看不到界面」——
         // 用户只能去翻菜单栏那个不起眼的托盘图标。这里把它接回面板。
+        //
+        // `RunEvent::Reopen` 只有 macOS 版本才存在（其它平台编译期就没有这个变体），
+        // 所以必须 cfg 掉，否则 Linux/Windows 的界面 job 直接编译失败。
+        #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { .. } = event {
             show_window(app);
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app, event);
     });
     Ok(())
 }
