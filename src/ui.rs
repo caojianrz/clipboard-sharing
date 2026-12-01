@@ -27,6 +27,8 @@ pub struct StateInfo {
     /// 本机监听地址，`ip:port`。让别人照着这个填。
     pub endpoint: String,
     pub auto_accept_mb: u64,
+    /// 启动时是否自动重连已配对设备（面板上的开关，改它走 `set_auto_reconnect`）
+    pub auto_reconnect: bool,
     pub paused: bool,
     pub trusted: usize,
     pub home: String,

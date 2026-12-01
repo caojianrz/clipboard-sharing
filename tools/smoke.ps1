@@ -44,7 +44,7 @@ function Wait-Log([string]$Path, [string]$Pattern, [int]$Seconds) {
     return $false
 }
 
-function Start-Peer([string]$Name, [string]$ClipHome, [string]$Log, [int]$Port, [string]$Peers = "", [switch]$NoSend) {
+function Start-Peer([string]$Name, [string]$ClipHome, [string]$Log, [int]$Port, [string]$Peers = "", [switch]$NoSend, [switch]$AutoReconnect) {
     $env:CLIPSHARE_HOME = $ClipHome
     $env:CLIPSHARE_NAME = $Name
     $env:CLIPSHARE_PORT = "$Port"
@@ -52,6 +52,9 @@ function Start-Peer([string]$Name, [string]$ClipHome, [string]$Log, [int]$Port, 
     if ($Peers) { $env:CLIPSHARE_PEERS = $Peers } else { Remove-Item Env:CLIPSHARE_PEERS -ErrorAction SilentlyContinue }
     $env:CLIPSHARE_AUTO_PAIR = "1"
     $env:CLIPSHARE_AUTO_ACCEPT_MB = "500"
+    # 启动时自动重连的开关；不给就是关
+    if ($AutoReconnect) { $env:CLIPSHARE_AUTO_RECONNECT = "1" }
+    else { Remove-Item Env:CLIPSHARE_AUTO_RECONNECT -ErrorAction SilentlyContinue }
     if ($NoSend) { $env:CLIPSHARE_NO_SEND = "1" }
     else { Remove-Item Env:CLIPSHARE_NO_SEND -ErrorAction SilentlyContinue }
     $p = Start-Process -FilePath $Bin -ArgumentList "--headless" `
@@ -72,7 +75,7 @@ try {
 
     Start-Peer "接收端" $B (Join-Path $work "b.log") -Port 48641 -NoSend | Out-Null
     Start-Sleep -Seconds 2
-    Start-Peer "发送端" $A (Join-Path $work "a.log") -Port 48642 -Peers "127.0.0.1:48641" | Out-Null
+    $aProc = Start-Peer "发送端" $A (Join-Path $work "a.log") -Port 48642 -Peers "127.0.0.1:48641"
 
     $aLog = Join-Path $work "a.log"
     $bLog = Join-Path $work "b.log"
@@ -86,6 +89,22 @@ try {
         Fail "连接：25 秒内没连上"
         Get-Content $aLog -ErrorAction SilentlyContinue | Select-Object -Last 15
         throw "连接阶段失败，后面没有意义"
+    }
+
+    # ---------- 1b. 启动时自动重连 ----------
+    # 用同一份 home 重启：devices.json 记着地址和公钥，trusted.json 记着信任关系，
+    # 开关打开就该自己连回去——不用再给地址，也不用再来一遍配对。
+    Stop-Process -Id $aProc.Id -Force -ErrorAction SilentlyContinue
+    # 等接收端把那条死连接清掉：同一个设备 id 的第二条连接会被判成重复而关掉
+    Start-Sleep -Seconds 2
+    $a2Log = Join-Path $work "a2.log"
+    Start-Peer "发送端" $A $a2Log -Port 48642 -AutoReconnect | Out-Null
+    if (Wait-Log $a2Log "^\[连接\] 接收端" 25) {
+        Pass "自动重连：开关打开时启动即连回已配对设备"
+    } else {
+        Fail "自动重连：开关打开了却没有自己连回去"
+        Get-Content (Join-Path $A "devices.json") -ErrorAction SilentlyContinue
+        Get-Content $a2Log -ErrorAction SilentlyContinue | Select-Object -Last 12
     }
 
     # ---------- 2. 文本 ----------
@@ -168,9 +187,9 @@ try {
 
 Write-Host ""
 # 检查项数量对不上就说明脚本中途跳过了，不能报通过
-if ($script:failed -eq 0 -and $script:checks -ge 6) {
+if ($script:failed -eq 0 -and $script:checks -ge 7) {
     Write-Host "全部通过"
     exit 0
 }
-Write-Host "失败（跑了 $($script:checks) 项，预期 6 项）"
+Write-Host "失败（跑了 $($script:checks) 项，预期 7 项）"
 exit 1

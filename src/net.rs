@@ -123,9 +123,9 @@ pub fn parse_endpoint(spec: &str, default_port: u16) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow!("解析不到地址：{host}"))
 }
 
-fn remember(ctx: &NetCtx, addr: &str, name: &str, id: &str) {
+fn remember(ctx: &NetCtx, addr: &str, name: &str, id: &str, public: &str) {
     let mut d = ctx.devices.lock().unwrap();
-    d.upsert(addr, name, id);
+    d.upsert(addr, name, id, public);
     d.save(&ctx.home);
 }
 
@@ -150,7 +150,7 @@ fn verify(
     let hex = crypto::hex_encode(public);
 
     if ctx.trust.lock().unwrap().is_trusted(&hex) {
-        remember(ctx, addr, name, id);
+        remember(ctx, addr, name, id, &hex);
         return true;
     }
 
@@ -160,7 +160,7 @@ fn verify(
             t.insert(&hex, name, sas);
             t.save(&ctx.home);
         }
-        remember(ctx, addr, name, id);
+        remember(ctx, addr, name, id, &hex);
         println!("[配对] 自动接受（开发模式） 配对码 {}", sas);
         ctx.ui
             .toast("warn", &format!("已自动信任「{}」（开发模式）", name));
@@ -184,7 +184,7 @@ fn verify(
         t.insert(&hex, name, sas);
         t.save(&ctx.home);
     }
-    remember(ctx, addr, name, id);
+    remember(ctx, addr, name, id, &hex);
     println!("[配对] 已信任「{}」 配对码 {}", name, sas);
     ctx.ui.toast("ok", &format!("已信任「{}」", name));
     true
@@ -200,9 +200,11 @@ fn start_session(stream: TcpStream, ctx: NetCtx, initiator: bool) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[安全] 与 {} 握手失败: {e}", remote);
-            let _ = ctx
-                .tx
-                .send(Event::ConnectFailed(remote, format!("握手失败：{e}")));
+            let _ = ctx.tx.send(Event::ConnectFailed {
+                addr: remote,
+                why: format!("握手失败：{e}"),
+                quiet: false,
+            });
             return;
         }
     };
@@ -288,16 +290,34 @@ fn start_session(stream: TcpStream, ctx: NetCtx, initiator: bool) {
 ///
 /// 解析与建连都在独立线程里做：DNS 卡住、对端不在线都不能冻住界面。
 pub fn dial(spec: &str, ctx: NetCtx) {
+    dial_inner(spec, ctx, false)
+}
+
+/// 启动时自动重连专用：失败不弹错误。
+///
+/// 对方只是没开机、还没连上 Wi-Fi，这是常态，不是故障；启动时甩一串红色 toast
+/// 只会让人以为软件坏了。真正的失败原因照样写日志，排查时翻得到。
+pub fn dial_quiet(spec: &str, ctx: NetCtx) {
+    dial_inner(spec, ctx, true)
+}
+
+fn dial_inner(spec: &str, ctx: NetCtx, quiet: bool) {
     let spec = spec.trim().to_string();
     thread::spawn(move || {
         let addr = match parse_endpoint(&spec, ctx.port) {
             Ok(a) => a,
             Err(e) => {
-                let _ = ctx.tx.send(Event::ConnectFailed(spec, e.to_string()));
+                let _ = ctx.tx.send(Event::ConnectFailed {
+                    addr: spec,
+                    why: e.to_string(),
+                    quiet,
+                });
                 return;
             }
         };
-        let _ = ctx.tx.send(Event::Connecting(addr.to_string()));
+        if !quiet {
+            let _ = ctx.tx.send(Event::Connecting(addr.to_string()));
+        }
         match TcpStream::connect_timeout(&addr, Duration::from_secs(4)) {
             Ok(stream) => start_session(stream, ctx, true),
             Err(e) => {
@@ -308,7 +328,11 @@ pub fn dial(spec: &str, ctx: NetCtx) {
                     }
                     _ => e.to_string(),
                 };
-                let _ = ctx.tx.send(Event::ConnectFailed(addr.to_string(), reason));
+                let _ = ctx.tx.send(Event::ConnectFailed {
+                    addr: addr.to_string(),
+                    why: reason,
+                    quiet,
+                });
             }
         }
     });

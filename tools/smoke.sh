@@ -86,7 +86,8 @@ sleep 2
 CLIPSHARE_HOME="$PAIR_A" CLIPSHARE_NAME=发送端 CLIPSHARE_PORT=$PAIR_PORT_A \
 CLIPSHARE_PEERS="127.0.0.1:$PAIR_PORT_B" "$BIN" --headless \
     <"$WORK/pair-a.in" >"$WORK/pair-a.log" 2>&1 &
-PIDS="$PIDS $!"
+PAIR_A_PID=$!
+PIDS="$PIDS $PAIR_A_PID"
 
 CODE=""
 i=0
@@ -126,6 +127,49 @@ else
 fi
 exec 3>&-
 exec 4>&-
+
+# ---------- 1b. 启动时自动重连（开关）----------
+# 用同一份 home 重启：devices.json 记着地址和公钥，trusted.json 记着信任，
+# 开关打开就该自己连回去——不用再敲地址，也不用再输一次配对码。
+kill "$PAIR_A_PID" 2>/dev/null
+wait "$PAIR_A_PID" 2>/dev/null
+# 等接收端把那条死连接清掉：同一个设备 id 的第二条连接会被判成重复而直接关掉
+sleep 2
+
+CLIPSHARE_HOME="$PAIR_A" CLIPSHARE_NAME=发送端 CLIPSHARE_PORT=$PAIR_PORT_A \
+CLIPSHARE_AUTO_RECONNECT=1 "$BIN" --headless </dev/null >"$WORK/pair-a2.log" 2>&1 &
+PAIR_A2_PID=$!
+PIDS="$PIDS $PAIR_A2_PID"
+
+if wait_for "开关打开时自动连回已配对设备" 20 grep -q "^\[连接\] 接收端" "$WORK/pair-a2.log"; then
+    if grep -q "配对码" "$WORK/pair-a2.log"; then
+        fail "自动重连：已配对的设备又要求输配对码"
+    else
+        pass "自动重连：开关打开时启动即连回，不再要配对码"
+    fi
+else
+    fail "自动重连：开关打开了却没有自己连回去"
+    echo "----- 配对阶段记下的设备 -----"
+    cat "$PAIR_A/devices.json" 2>/dev/null
+    echo "----- 重启后的日志 -----"
+    tail -15 "$WORK/pair-a2.log"
+fi
+
+kill "$PAIR_A2_PID" 2>/dev/null
+wait "$PAIR_A2_PID" 2>/dev/null
+sleep 1
+
+# 默认关：什么都没有的情况下不许主动往外拨——「连过」不等于「可以随便连」
+CLIPSHARE_HOME="$PAIR_A" CLIPSHARE_NAME=发送端 CLIPSHARE_PORT=$PAIR_PORT_A \
+    "$BIN" --headless </dev/null >"$WORK/pair-a3.log" 2>&1 &
+PIDS="$PIDS $!"
+sleep 6
+if grep -q "\[连接\]" "$WORK/pair-a3.log"; then
+    fail "自动重连：开关关着却主动拨号了"
+    cat "$WORK/pair-a3.log"
+else
+    pass "自动重连：开关默认关闭，不自己拨号"
+fi
 
 # ---------- 2. 两个实例按地址互连 ----------
 CLIPSHARE_HOME="$B" CLIPSHARE_NAME=接收端 CLIPSHARE_NO_SEND=1 \

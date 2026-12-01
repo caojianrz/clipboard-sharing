@@ -51,10 +51,20 @@ pub struct AppUi {
     /// 设备列表快照：启动时引擎会比 webview 先推送，事件没人接，
     /// 所以留一份让前端能主动来拉。
     devices: Mutex<Vec<crate::ui::DeviceInfo>>,
+    /// 面板上会被改、且要跨重启记住的偏好
+    settings: Mutex<crate::settings::Settings>,
+    /// settings.json 的落盘位置
+    home: std::path::PathBuf,
 }
 
 impl AppUi {
-    fn new(app: AppHandle, prompter: Arc<Prompter>, auto_accept: u64) -> Arc<Self> {
+    fn new(
+        app: AppHandle,
+        prompter: Arc<Prompter>,
+        auto_accept: u64,
+        home: std::path::PathBuf,
+        auto_reconnect: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             app,
             prompter,
@@ -68,6 +78,8 @@ impl AppUi {
             pending: Mutex::new(None),
             tries: Mutex::new(std::collections::HashMap::new()),
             devices: Mutex::new(Vec::new()),
+            settings: Mutex::new(crate::settings::Settings { auto_reconnect }),
+            home,
         })
     }
 
@@ -288,6 +300,16 @@ fn set_auto_accept(ui: State<'_, Arc<AppUi>>, mb: u64) -> u64 {
     mb
 }
 
+/// 启动时自动重连的开关。当场写盘——这类开关如果重启就丢，
+/// 用户会以为「开了没生效」，而真正的生效时机恰恰是下一次启动。
+#[tauri::command]
+fn set_auto_reconnect(ui: State<'_, Arc<AppUi>>, on: bool) -> bool {
+    let mut s = ui.settings.lock().unwrap();
+    s.auto_reconnect = on;
+    s.save(&ui.home);
+    on
+}
+
 #[tauri::command]
 fn open_inbox(ui: State<'_, Arc<AppUi>>) -> Result<(), String> {
     let dir = ui
@@ -370,6 +392,7 @@ pub fn run() -> anyhow::Result<()> {
             get_state,
             set_paused,
             set_auto_accept,
+            set_auto_reconnect,
             open_inbox,
             get_cache,
             get_devices,
@@ -379,7 +402,13 @@ pub fn run() -> anyhow::Result<()> {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
-            let ui = AppUi::new(handle.clone(), prompter.clone(), cfg.auto_accept);
+            let ui = AppUi::new(
+                handle.clone(),
+                prompter.clone(),
+                cfg.auto_accept,
+                cfg.home.clone(),
+                cfg.auto_reconnect,
+            );
             app.manage(ui.clone());
 
             build_tray(&handle, ui.clone())?;

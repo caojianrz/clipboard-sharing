@@ -18,6 +18,10 @@ pub struct Device {
     pub id: String,
     #[serde(default)]
     pub last_connected: u64,
+    /// 对端静态公钥（hex）。启动时自动重连要靠它确认「这台还在信任库里」——
+    /// 光有地址不够：信任被撤销之后，地址不该再有任何自动行为。
+    #[serde(default)]
+    pub public: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -41,7 +45,7 @@ impl DeviceStore {
     }
 
     /// 同一台设备换了地址（DHCP 重新分配）时按 id 覆盖，避免列表里堆一串死地址。
-    pub fn upsert(&mut self, addr: &str, name: &str, id: &str) {
+    pub fn upsert(&mut self, addr: &str, name: &str, id: &str, public: &str) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -56,6 +60,9 @@ impl DeviceStore {
             if !id.is_empty() {
                 d.id = id.to_string();
             }
+            if !public.is_empty() {
+                d.public = public.to_string();
+            }
             d.last_connected = now;
             return;
         }
@@ -64,7 +71,20 @@ impl DeviceStore {
             name: name.to_string(),
             id: id.to_string(),
             last_connected: now,
+            public: public.to_string(),
         });
+    }
+
+    /// 启动时自动重连的候选：地址、公钥都在，且公钥仍在信任库里。
+    ///
+    /// 只信任不猜：`trust` 由调用方传进来（`crypto::TrustStore`），这里不做任何
+    /// 「连过就当朋友」的推断。
+    pub fn reconnect_targets(&self, trusted: impl Fn(&str) -> bool) -> Vec<String> {
+        self.devices
+            .iter()
+            .filter(|d| !d.addr.is_empty() && !d.public.is_empty() && trusted(&d.public))
+            .map(|d| d.addr.clone())
+            .collect()
     }
 }
 
@@ -75,8 +95,8 @@ mod tests {
     #[test]
     fn upsert_by_id_replaces_old_address() {
         let mut s = DeviceStore::default();
-        s.upsert("192.168.1.5:48621", "台式机", "dev-a");
-        s.upsert("192.168.1.9:48621", "台式机", "dev-a");
+        s.upsert("192.168.1.5:48621", "台式机", "dev-a", "aa");
+        s.upsert("192.168.1.9:48621", "台式机", "dev-a", "aa");
         assert_eq!(s.devices.len(), 1);
         assert_eq!(s.devices[0].addr, "192.168.1.9:48621");
     }
@@ -84,9 +104,19 @@ mod tests {
     #[test]
     fn upsert_without_id_matches_by_address() {
         let mut s = DeviceStore::default();
-        s.upsert("10.0.0.2:48621", "笔记本", "");
-        s.upsert("10.0.0.2:48621", "笔记本（改名）", "");
+        s.upsert("10.0.0.2:48621", "笔记本", "", "bb");
+        s.upsert("10.0.0.2:48621", "笔记本（改名）", "", "bb");
         assert_eq!(s.devices.len(), 1);
         assert_eq!(s.devices[0].name, "笔记本（改名）");
+    }
+
+    #[test]
+    fn reconnect_only_hits_trusted_devices_with_public_key() {
+        let mut s = DeviceStore::default();
+        s.upsert("10.0.0.2:48621", "已配对", "dev-a", "aa");
+        s.upsert("10.0.0.3:48621", "地址有了但公钥没记", "dev-b", "");
+        s.upsert("10.0.0.4:48621", "已撤销信任", "dev-c", "cc");
+        let targets = s.reconnect_targets(|p| p == "aa");
+        assert_eq!(targets, vec!["10.0.0.2:48621".to_string()]);
     }
 }

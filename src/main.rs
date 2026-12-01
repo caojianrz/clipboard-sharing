@@ -10,6 +10,7 @@ mod files;
 mod net;
 mod platform;
 mod proto;
+mod settings;
 mod ui;
 
 use clip::ClipContent;
@@ -36,6 +37,7 @@ CLIPSHARE_PORT            监听端口，默认 48621（对方只填 IP 时用�
 CLIPSHARE_PEERS           启动时主动连接的地址，逗号分隔，如 192.168.1.7
 CLIPSHARE_AUTO_ACCEPT_MB  小于该值自动接收，默认 20
 CLIPSHARE_AUTO_PAIR=1     自动接受配对（仅开发用，正式环境别有）
+CLIPSHARE_AUTO_RECONNECT=0/1  启动时自动重连已配对设备（覆盖 settings.json 里的开关）
 CLIPSHARE_NO_SEND=1       只接收不同步出去（展示机 / 联调时定住方向）
 CLIPSHARE_HIDE_ON_START=1  启动时不显示面板，只驻留托盘（开机自启用）
 CLIPSHARE_CACHE_TTL_HOURS 收件箱保留小时数，默认 24

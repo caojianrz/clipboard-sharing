@@ -29,8 +29,13 @@ pub enum Event {
     ClipboardChanged,
     /// 正在向某个地址发起连接（面板上给个「连接中」）
     Connecting(String),
-    /// 连不上：地址错、端口没开、握手失败、配对被拒
-    ConnectFailed(String, String),
+    /// 连不上：地址错、端口没开、握手失败、配对被拒。
+    /// `quiet` 表示这是启动时的自动重连——对方没开机是常态，不该弹红色错误。
+    ConnectFailed {
+        addr: String,
+        why: String,
+        quiet: bool,
+    },
     PeerUp(String, String),
     PeerDown(String),
     PeerMsg(Arc<Peer>, Msg),
@@ -47,6 +52,8 @@ pub struct Config {
     pub port: u16,
     /// 启动时主动连接的地址（脚本 / 联调用；界面上是用户自己点）
     pub peers: Vec<String>,
+    /// 启动时自动重连已配对过的设备（面板上的开关，存在 settings.json 里）
+    pub auto_reconnect: bool,
     pub auto_accept: u64,
     pub auto_pair: bool,
     /// 只接收不发送：用于共享展示机，也用于双实例联调时定住传输方向
@@ -87,12 +94,15 @@ impl Config {
         let no_send = std::env::var("CLIPSHARE_NO_SEND")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        // 面板上的开关存在 settings.json；环境变量能覆盖，方便脚本里开
+        let auto_reconnect = crate::settings::Settings::load(&home).auto_reconnect;
         Self {
             home,
             name,
             device_id,
             port,
             peers,
+            auto_reconnect,
             auto_accept: auto_mb * 1024 * 1024,
             auto_pair,
             no_send,
@@ -919,7 +929,7 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
 
     let net_ctx = net::NetCtx {
         identity,
-        trust,
+        trust: trust.clone(),
         devices: devices.clone(),
         ui: ui.clone(),
         home: cfg.home.clone(),
@@ -938,6 +948,7 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
         port: tcp_port,
         endpoint: net::local_endpoint(tcp_port),
         auto_accept_mb: ui.auto_accept() / 1048576,
+        auto_reconnect: cfg.auto_reconnect,
         paused: ui.paused(),
         trusted,
         home: cfg.home.display().to_string(),
@@ -948,6 +959,34 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
     // 正常使用是用户在面板里点「连接」。
     for spec in &cfg.peers {
         net::dial(spec, net_ctx.clone());
+    }
+
+    // 启动时自动重连（默认关）。
+    //
+    // 只拨「上次连过、公钥还在信任库里」的地址：没有配对过就什么都不会发生，
+    // 所以这条路不会让陌生设备在用户不知情时连进来。失败按安静模式处理——
+    // 对方没开机是常态，启动就甩一排红色错误只会让人以为软件坏了。
+    if cfg.auto_reconnect {
+        let targets: Vec<String> = {
+            let store = devices.lock().unwrap();
+            let trust = trust.lock().unwrap();
+            store.reconnect_targets(|public| trust.is_trusted(public))
+        };
+        let targets: Vec<String> = targets
+            .into_iter()
+            .filter(|addr| !cfg.peers.iter().any(|p| p == addr))
+            .collect();
+        if !targets.is_empty() {
+            println!(
+                "[连接] 自动重连 {} 台已配对设备：{}",
+                targets.len(),
+                targets.join(", ")
+            );
+            ui.toast("info", &format!("正在重连 {} 台已配对设备", targets.len()));
+        }
+        for addr in targets {
+            net::dial_quiet(&addr, net_ctx.clone());
+        }
     }
 
     let (clip_tx, clip_rx) = mpsc::channel::<()>();
@@ -1015,9 +1054,12 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
                         state.ui.toast("info", &format!("正在连接 {addr}…"));
                     }
 
-                    Event::ConnectFailed(addr, why) => {
+                    Event::ConnectFailed { addr, why, quiet } => {
                         println!("[连接] {} 失败：{}", addr, why);
-                        state.ui.toast("err", &format!("连不上 {addr}：{why}"));
+                        // 自动重连失败只写日志：对方关机、还没连上网都很常见
+                        if !quiet {
+                            state.ui.toast("err", &format!("连不上 {addr}：{why}"));
+                        }
                     }
 
                     Event::PeerUp(id, name) => {
