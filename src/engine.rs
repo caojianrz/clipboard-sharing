@@ -60,14 +60,26 @@ pub struct Config {
     pub no_send: bool,
 }
 
+/// 数据目录：`CLIPSHARE_HOME` 优先，否则 `~/.clipshare`。
+///
+/// Windows 上通常没有 `HOME`（Git Bash 里才有），只有 `USERPROFILE`。早先只读 `HOME`、
+/// 失败就退回 `"."`，后果是双击启动时数据落在 exe 旁边：换个工作目录启动就成了新设备，
+/// 配对关系、设备列表、设置全部重来。这里两个都试，实在没有才退回当前目录。
+fn data_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("CLIPSHARE_HOME") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let base = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(base).join(".clipshare")
+}
+
 impl Config {
     pub fn from_env() -> Self {
-        let home = std::env::var("CLIPSHARE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
-                    .join(".clipshare")
-            });
+        let home = data_dir();
         fs::create_dir_all(&home).ok();
         let device_id = load_or_create_id(&home);
         let name = std::env::var("CLIPSHARE_NAME")

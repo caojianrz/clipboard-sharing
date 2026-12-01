@@ -31,7 +31,7 @@ clipshare — 局域网剪贴板共享
 --gc                 清理一次收件箱缓存（默认按 TTL，--all 忽略 TTL，--dry 只看不删）
 
 环境变量
-CLIPSHARE_HOME            数据目录，默认 ~/.clipshare
+CLIPSHARE_HOME            数据目录，默认 ~/.clipshare（Windows 为 %USERPROFILE%\\.clipshare）
 CLIPSHARE_NAME            设备显示名
 CLIPSHARE_PORT            监听端口，默认 48621（对方只填 IP 时用它）
 CLIPSHARE_PEERS           启动时主动连接的地址，逗号分隔，如 192.168.1.7

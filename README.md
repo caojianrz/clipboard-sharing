@@ -78,7 +78,7 @@ clipshare --gc --dry       # 只看缓存会清掉什么
 
 | 变量 | 作用 |
 |---|---|
-| `CLIPSHARE_HOME` | 数据目录，默认 `~/.clipshare` |
+| `CLIPSHARE_HOME` | 数据目录，默认 `~/.clipshare`（Windows 为 `%USERPROFILE%\.clipshare`） |
 | `CLIPSHARE_NAME` | 设备显示名 |
 | `CLIPSHARE_PORT` | 监听端口，默认 48621（对方只填 IP 时用它） |
 | `CLIPSHARE_PEERS` | 启动时就主动连接，逗号分隔，如 `192.168.1.7`（脚本用） |
