@@ -18,7 +18,16 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 struct PairRequest {
     key: String,
     name: String,
+    addr: String,
     sas: String,
+}
+
+/// 主动连入时给前端的载荷：**故意不带 sas**，让用户只能从对方屏幕上抄。
+#[derive(Serialize, Clone)]
+struct CodeRequest {
+    key: String,
+    name: String,
+    addr: String,
 }
 
 pub struct AppUi {
@@ -30,6 +39,18 @@ pub struct AppUi {
     clean: AtomicBool,
     cache: Mutex<Option<CacheInfo>>,
     snapshot: Mutex<Option<StateInfo>>,
+    /// 用户填的地址，等引擎下一轮 tick 取走
+    connect: Mutex<Vec<String>>,
+    /// 待输入的配对码：prompt key → 期望值。校验在 Rust 侧做，前端拿不到。
+    expect: Mutex<std::collections::HashMap<String, String>>,
+    /// 最后一条需要用户回答的提示。前端加载完成前发出的事件会丢，
+    /// 所以留一份，`ui_ready` 时补发（引擎在 setup 里就拨号，很容易抢在页面之前）。
+    pending: Mutex<Option<(String, serde_json::Value)>>,
+    /// 每个配对码输入弹窗已经试了几次。连错 5 次直接放弃，不给无限猜的机会。
+    tries: Mutex<std::collections::HashMap<String, u8>>,
+    /// 设备列表快照：启动时引擎会比 webview 先推送，事件没人接，
+    /// 所以留一份让前端能主动来拉。
+    devices: Mutex<Vec<crate::ui::DeviceInfo>>,
 }
 
 impl AppUi {
@@ -42,11 +63,44 @@ impl AppUi {
             clean: AtomicBool::new(false),
             cache: Mutex::new(None),
             snapshot: Mutex::new(None),
+            connect: Mutex::new(Vec::new()),
+            expect: Mutex::new(std::collections::HashMap::new()),
+            pending: Mutex::new(None),
+            tries: Mutex::new(std::collections::HashMap::new()),
+            devices: Mutex::new(Vec::new()),
         })
     }
 
     fn fire<S: Serialize + Clone>(&self, name: &str, payload: S) {
         let _ = self.app.emit(name, payload);
+    }
+
+    /// 需要用户回答的提示：记一份再发，前端晚了能补上。
+    fn fire_prompt<S: Serialize + Clone>(&self, name: &str, payload: S) {
+        if let Ok(v) = serde_json::to_value(&payload) {
+            *self.pending.lock().unwrap() = Some((name.to_string(), v));
+        }
+        self.fire(name, payload);
+    }
+
+    fn clear_prompt(&self) {
+        *self.pending.lock().unwrap() = None;
+    }
+
+    /// 前端就绪：把没送到的提示补发一次。
+    fn replay_prompt(&self) {
+        let pending = self.pending.lock().unwrap().take();
+        if let Some((name, payload)) = pending {
+            let _ = self.app.emit(&name, payload);
+        }
+    }
+
+    fn check_code(&self, key: &str, code: &str) -> bool {
+        let expect = self.expect.lock().unwrap();
+        expect
+            .get(key)
+            .map(|want| want == code.trim())
+            .unwrap_or(false)
     }
 }
 
@@ -87,15 +141,43 @@ impl Ui for AppUi {
         );
     }
 
-    /// 配对必须挡住会话线程，所以这里是阻塞的：登记 → 弹框 → 等答案（超时即拒绝）。
-    fn ask_pair(&self, name: &str, sas: &str) -> bool {
+    /// 主动连入：弹输入框让用户抄对方屏幕上的码。这里**不把 sas 发给前端**，
+    /// 校验留在 Rust 侧——前端能拿到就等于「自己念给自己听」，配对码也就没意义了。
+    fn ask_pair_code(&self, name: &str, addr: &str, sas: &str) -> bool {
+        let key = format!("code:{sas}");
+        self.expect
+            .lock()
+            .unwrap()
+            .insert(key.clone(), sas.to_string());
+        self.tries.lock().unwrap().insert(key.clone(), 0);
+        let rx = self.prompter.register(&key);
+        self.fire_prompt(
+            "pair-code",
+            CodeRequest {
+                key: key.clone(),
+                name: name.to_string(),
+                addr: addr.to_string(),
+            },
+        );
+        show_window(&self.app);
+        let ok = rx.recv_timeout(Duration::from_secs(120)).unwrap_or(false);
+        self.expect.lock().unwrap().remove(&key);
+        self.tries.lock().unwrap().remove(&key);
+        self.prompter.forget(&key);
+        self.fire("pair-done", key);
+        ok
+    }
+
+    /// 被连入：把码显示出来让用户决定。
+    fn confirm_pair(&self, name: &str, addr: &str, sas: &str) -> bool {
         let key = format!("pair:{sas}");
         let rx = self.prompter.register(&key);
-        self.fire(
+        self.fire_prompt(
             "pair-request",
             PairRequest {
                 key: key.clone(),
                 name: name.to_string(),
+                addr: addr.to_string(),
                 sas: sas.to_string(),
             },
         );
@@ -104,6 +186,15 @@ impl Ui for AppUi {
         self.prompter.forget(&key);
         self.fire("pair-done", key);
         ok
+    }
+
+    fn devices(&self, list: Vec<crate::ui::DeviceInfo>) {
+        *self.devices.lock().unwrap() = list.clone();
+        self.fire("devices", list);
+    }
+
+    fn take_connect_requests(&self) -> Vec<String> {
+        std::mem::take(&mut *self.connect.lock().unwrap())
     }
 
     fn paused(&self) -> bool {
@@ -142,7 +233,41 @@ fn show_window(app: &AppHandle) {
 
 #[tauri::command]
 fn answer(ui: State<'_, Arc<AppUi>>, key: String, ok: bool) -> bool {
+    ui.clear_prompt();
     ui.prompter.answer(&key, ok)
+}
+
+/// 面板上点了「连接」。真正拨号在引擎线程，这里只摆进队列。
+#[tauri::command]
+fn connect(ui: State<'_, Arc<AppUi>>, addr: String) -> bool {
+    let addr = addr.trim().to_string();
+    if addr.is_empty() {
+        return false;
+    }
+    ui.connect.lock().unwrap().push(addr);
+    true
+}
+
+/// 提交配对码。校验在 Rust 侧，错了不清弹窗，让用户重试；连错 5 次直接判失败。
+#[tauri::command]
+fn submit_code(ui: State<'_, Arc<AppUi>>, key: String, code: String) -> bool {
+    let tries = {
+        let mut m = ui.tries.lock().unwrap();
+        let n = m.entry(key.clone()).or_insert(0);
+        *n += 1;
+        *n
+    };
+    if ui.check_code(&key, &code) {
+        ui.clear_prompt();
+        ui.prompter.answer(&key, true);
+        true
+    } else {
+        if tries >= 5 {
+            ui.clear_prompt();
+            ui.prompter.answer(&key, false);
+        }
+        false
+    }
 }
 
 #[tauri::command]
@@ -177,10 +302,17 @@ fn open_inbox(ui: State<'_, Arc<AppUi>>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn ui_ready() -> bool {
+fn ui_ready(ui: State<'_, Arc<AppUi>>) -> bool {
     // 前端加载完成并成功回调，说明 webview 与 IPC 都正常（无窗口环境下唯一的自检信号）
     eprintln!("[ui] 前端已就绪，IPC 正常");
+    // 加载期间可能有连接进来、配对提示已经发过但没人接，这里补一次
+    ui.replay_prompt();
     true
+}
+
+#[tauri::command]
+fn get_devices(ui: State<'_, Arc<AppUi>>) -> Vec<crate::ui::DeviceInfo> {
+    ui.devices.lock().unwrap().clone()
 }
 
 #[tauri::command]
@@ -233,11 +365,14 @@ pub fn run() -> anyhow::Result<()> {
     let builder = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             answer,
+            connect,
+            submit_code,
             get_state,
             set_paused,
             set_auto_accept,
             open_inbox,
             get_cache,
+            get_devices,
             clean_cache,
             ui_ready,
             quit_app

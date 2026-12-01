@@ -24,11 +24,21 @@ pub struct StateInfo {
     pub id: String,
     pub public: String,
     pub port: u16,
-    pub discovery_port: u16,
+    /// 本机监听地址，`ip:port`。让别人照着这个填。
+    pub endpoint: String,
     pub auto_accept_mb: u64,
     pub paused: bool,
     pub trusted: usize,
     pub home: String,
+}
+
+/// 面板上的设备行：手动加过的地址 + 当前是否在线。
+#[derive(Serialize, Clone)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub addr: String,
+    pub id: String,
+    pub online: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -86,8 +96,15 @@ pub trait Ui: Send + Sync + 'static {
     fn offer_done(&self, id: &str);
     fn progress(&self, p: Progress);
     fn toast(&self, level: &str, text: &str);
-    /// 阻塞直到用户确认，返回是否信任。由实现方负责超时（默认拒绝）。
-    fn ask_pair(&self, name: &str, sas: &str) -> bool;
+    /// 主动连入时用：让对方读出「被连的那台机器」屏幕上显示的配对码并输入。
+    /// 输入正确即视为校验通过，阻塞到用户回答或超时（超时按拒绝处理）。
+    fn ask_pair_code(&self, name: &str, addr: &str, sas: &str) -> bool;
+    /// 被连入时用：把配对码显示给用户，由用户决定允许或拒绝。
+    fn confirm_pair(&self, name: &str, addr: &str, sas: &str) -> bool;
+    /// 面板上的设备列表（手动添加过的地址 + 在线状态）
+    fn devices(&self, list: Vec<DeviceInfo>);
+    /// 用户在面板里点了「连接」。取走即清空，引擎下一轮 tick 发起连接。
+    fn take_connect_requests(&self) -> Vec<String>;
     fn paused(&self) -> bool;
     fn auto_accept(&self) -> u64;
     /// 收件箱占用与最近一次清理结果
@@ -118,7 +135,7 @@ impl Ui for CliUi {
         println!("clipshare {} ({})", s.name, s.id);
         println!("  数据目录  {}", s.home);
         println!("  身份公钥  {}", s.public);
-        println!("  TCP 端口  {} / 发现端口 {}", s.port, s.discovery_port);
+        println!("  本机地址  {}   ← 让对方填这个", s.endpoint);
         println!(
             "  自动接收  {:.0} MB 以下（已配对 {} 台）\n",
             s.auto_accept_mb as f64, s.trusted
@@ -181,11 +198,63 @@ impl Ui for CliUi {
         println!("[{}] {}", level, text);
     }
 
-    fn ask_pair(&self, name: &str, sas: &str) -> bool {
+    fn devices(&self, list: Vec<DeviceInfo>) {
+        if list.is_empty() {
+            return;
+        }
+        println!("[设备] 已添加 {} 台", list.len());
+        for d in list {
+            println!(
+                "       {} {} ({})",
+                d.name,
+                d.addr,
+                if d.online { "在线" } else { "未连接" }
+            );
+        }
+    }
+
+    fn take_connect_requests(&self) -> Vec<String> {
+        // 终端模式没有面板可点，连接靠 CLIPSHARE_PEERS 或重启时带地址
+        Vec::new()
+    }
+
+    /// 主动拨号的一方：必须输入对端屏幕上显示的码。三次机会，空行即放弃。
+    fn ask_pair_code(&self, name: &str, addr: &str, sas: &str) -> bool {
         println!();
-        println!("[配对] 未配对设备「{}」请求连接", name);
-        println!("       配对码  {}   ← 应与对方屏幕上显示的完全一致", sas);
-        println!("       两端不一致说明有人中间劫持，请拒绝");
+        println!("[配对] 正在连接「{}」({})", name, addr);
+        println!("       它应该显示了一个 6 位配对码，请照抄输入");
+        for attempt in 1..=3 {
+            print!(
+                "       配对码{}: ",
+                if attempt > 1 {
+                    "（不一致，再试）"
+                } else {
+                    ""
+                }
+            );
+            let _ = io::stdout().flush();
+            let mut s = String::new();
+            if io::stdin().read_line(&mut s).unwrap_or(0) == 0 {
+                return false;
+            }
+            let input = s.trim();
+            if input.is_empty() {
+                return false;
+            }
+            if input == sas {
+                return true;
+            }
+        }
+        println!("       连续三次不一致，放弃");
+        false
+    }
+
+    /// 被连入的一方：把码打出来，让用户决定。
+    fn confirm_pair(&self, name: &str, addr: &str, sas: &str) -> bool {
+        println!();
+        println!("[配对] 「{}」({}) 请求连接", name, addr);
+        println!("       配对码  {}   ← 请让发起方输入这 6 位数字", sas);
+        println!("       不是你主动发起的连接，就拒绝");
         print!("       允许连接？[y/N] ");
         let _ = io::stdout().flush();
         let mut s = String::new();

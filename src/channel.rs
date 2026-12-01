@@ -155,6 +155,17 @@ impl Channel {
         self.with(|w| w.json(msg))
     }
 
+    /// 主动断开。配对被拒时用：不关掉的话对端会一直等到 TCP 超时，
+    /// 界面上就是「卡在连接中」很久。
+    pub fn close(&self) {
+        if let Ok(s) = self.tx.lock() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        if let Ok(r) = self.rx.lock() {
+            let _ = r.get_ref().shutdown(Shutdown::Both);
+        }
+    }
+
     pub fn recv(&self) -> io::Result<(u8, Vec<u8>)> {
         let mut rx = self.rx.lock().unwrap();
         let cipher = read_raw(&mut *rx)?;

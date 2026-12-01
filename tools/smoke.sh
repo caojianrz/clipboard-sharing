@@ -64,24 +64,87 @@ echo "二进制  $BIN"
 echo "工作区  $WORK"
 echo
 
-# ---------- 起两个实例 ----------
+# ---------- 1. 配对码：真实流程（不自动配对）----------
+# 现在没有局域网自动发现，连接必须有人主动给地址；首次连接还要报出对端屏幕上的 6 位码。
+# 这一拍专门验证它：故意先敲错一次，再用正确的码接上。
+PAIR_A="$WORK/pair-a"
+PAIR_B="$WORK/pair-b"
+PAIR_PORT_A=48633
+PAIR_PORT_B=48634
+mkdir -p "$PAIR_A" "$PAIR_B"
+# 每个进程一个 FIFO：两个进程读同一个 FIFO 会抢数据，配对码只会被其中一个读到
+mkfifo "$WORK/pair-a.in" "$WORK/pair-b.in"
+# 用读写方式占住 FIFO，否则子进程 `< fifo` 会阻塞在 open 上，根本跑不起来
+exec 3<>"$WORK/pair-b.in"
+exec 4<>"$WORK/pair-a.in"
+
+CLIPSHARE_HOME="$PAIR_B" CLIPSHARE_NAME=接收端 CLIPSHARE_NO_SEND=1 \
+CLIPSHARE_PORT=$PAIR_PORT_B "$BIN" --headless <"$WORK/pair-b.in" >"$WORK/pair-b.log" 2>&1 &
+PIDS="$PIDS $!"
+sleep 2
+
+CLIPSHARE_HOME="$PAIR_A" CLIPSHARE_NAME=发送端 CLIPSHARE_PORT=$PAIR_PORT_A \
+CLIPSHARE_PEERS="127.0.0.1:$PAIR_PORT_B" "$BIN" --headless \
+    <"$WORK/pair-a.in" >"$WORK/pair-a.log" 2>&1 &
+PIDS="$PIDS $!"
+
+CODE=""
+i=0
+while [ "$i" -lt 20 ]; do
+    CODE=$(grep -o "配对码  [0-9]\{6\}" "$WORK/pair-b.log" 2>/dev/null | head -1 | grep -o "[0-9]\{6\}")
+    [ -n "$CODE" ] && break
+    sleep 1
+    i=$((i + 1))
+done
+
+if [ -z "$CODE" ]; then
+    fail "配对码：5 秒内发起方没收到配对请求"
+    echo "----- 接收端日志 -----"; cat "$WORK/pair-b.log"
+else
+    printf "000000\n" >&4
+    sleep 1
+    printf "%s\n" "$CODE" >&4
+    sleep 1
+    printf "y\n" >&3
+
+    if wait_for "配对码校验后连接建立" 15 grep -q "^\[连接\] 接收端" "$WORK/pair-a.log"; then
+        pass "配对码：先错一次再输对，连接建立"
+    else
+        fail "配对码：输入正确的码之后仍然没连上"
+        tail -12 "$WORK/pair-a.log"
+    fi
+    if grep -q "不一致" "$WORK/pair-a.log"; then
+        pass "配对码：错码被拒，允许重试"
+    else
+        fail "配对码：错码没有被识别"
+    fi
+    if [ -f "$PAIR_A/trusted.json" ]; then
+        pass "配对码：信任关系已落盘"
+    else
+        fail "配对码：连上了却没写 trusted.json"
+    fi
+fi
+exec 3>&-
+exec 4>&-
+
+# ---------- 2. 两个实例按地址互连 ----------
 CLIPSHARE_HOME="$B" CLIPSHARE_NAME=接收端 CLIPSHARE_NO_SEND=1 \
-CLIPSHARE_AUTO_PAIR=1 CLIPSHARE_AUTO_ACCEPT_MB=500 \
+CLIPSHARE_PORT=48631 CLIPSHARE_AUTO_PAIR=1 CLIPSHARE_AUTO_ACCEPT_MB=500 \
     "$BIN" --headless >"$WORK/b.log" 2>&1 &
 PIDS="$PIDS $!"
 
-sleep 1
+sleep 2
 
-CLIPSHARE_HOME="$A" CLIPSHARE_NAME=发送端 \
+CLIPSHARE_HOME="$A" CLIPSHARE_NAME=发送端 CLIPSHARE_PORT=48632 \
+CLIPSHARE_PEERS="127.0.0.1:48631" \
 CLIPSHARE_AUTO_PAIR=1 CLIPSHARE_AUTO_ACCEPT_MB=500 CLIPSHARE_DEBUG=1 \
     "$BIN" --headless >"$WORK/a.log" 2>&1 &
 PIDS="$PIDS $!"
 
-# ---------- 1. 发现与配对 ----------
-if wait_for "两端互相发现" 20 grep -q "\[设备\] 当前在线 1" "$WORK/a.log"; then
-    pass "发现：发送端看到 1 台设备"
+if wait_for "按地址连上对端" 20 grep -q "\[设备\] 当前在线 1" "$WORK/a.log"; then
+    pass "连接：填 127.0.0.1:48631 后连上 1 台"
 else
-    fail "发现：20 秒内没看到对端，日志 $WORK/a.log"
+    fail "连接：20 秒内没连上，日志 $WORK/a.log"
     echo "----- a.log -----"; cat "$WORK/a.log"
     echo "----- b.log -----"; cat "$WORK/b.log"
     exit 1

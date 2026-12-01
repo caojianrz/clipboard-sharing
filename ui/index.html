@@ -201,6 +201,81 @@
         color: var(--ok);
         font-weight: 600;
       }
+      .addr {
+        font-size: 11px;
+        color: var(--sub);
+        font-variant-numeric: tabular-nums;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .addrow {
+        display: flex;
+        gap: 8px;
+        padding: 10px 13px 8px;
+        border-top: 1px solid var(--line);
+      }
+      .addrow input {
+        flex: 1;
+        min-width: 0;
+        padding: 6px 9px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 12.5px;
+        -webkit-user-select: text;
+        user-select: text;
+      }
+      .addrow input:focus {
+        outline: none;
+        border-color: var(--accent);
+      }
+      .addrow .btn {
+        padding: 6px 13px;
+        font-size: 12.5px;
+      }
+      .hint {
+        padding: 0 13px 10px;
+        font-size: 11px;
+        color: var(--sub);
+        line-height: 1.45;
+      }
+      .hint b {
+        font-weight: 600;
+        color: var(--text);
+        font-variant-numeric: tabular-nums;
+        -webkit-user-select: text;
+        user-select: text;
+      }
+      .code-input {
+        width: 100%;
+        margin: 12px 0 2px;
+        padding: 10px;
+        text-align: center;
+        letter-spacing: 7px;
+        font: 650 20px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+        border-radius: 10px;
+        border: 1px solid var(--line);
+        background: var(--bg);
+        color: var(--text);
+        -webkit-user-select: text;
+        user-select: text;
+      }
+      .code-input:focus {
+        outline: none;
+        border-color: var(--accent);
+      }
+      .code-input.err {
+        border-color: var(--err);
+      }
+      .err-text {
+        color: var(--err);
+        font-size: 11.5px;
+        min-height: 15px;
+        margin-top: 5px;
+      }
 
       .empty {
         padding: 16px 13px 18px;
@@ -540,8 +615,13 @@
 
       <main>
         <section class="card">
-          <div class="card-head"><span>已连接设备</span><span class="count" id="peerCount"></span></div>
-          <div id="peers"></div>
+          <div class="card-head"><span>设备</span><span class="count" id="peerCount"></span></div>
+          <div id="devices"></div>
+          <div class="addrow">
+            <input id="addrInput" type="text" placeholder="对方 IP 或主机名，如 192.168.1.7" autocomplete="off" spellcheck="false" />
+            <button class="btn primary" id="connectBtn">连接</button>
+          </div>
+          <div class="hint" id="myAddr">本机地址 —</div>
         </section>
 
         <section id="transfers"></section>
@@ -586,6 +666,7 @@
       const state = {
         info: null,
         peers: [],
+        devices: [],
         history: [],
         transfers: new Map(),
         paused: false,
@@ -635,7 +716,10 @@
         if (!s) return;
         el("devname").textContent = s.name + " · " + s.home;
         el("devname").title = s.home;
-        const n = state.peers.length;
+        el("myAddr").innerHTML =
+          "本机地址 <b>" + ESC(s.endpoint || "") + "</b> · 让对方填这个";
+        // 在线台数以设备列表为准：peers 事件可能早于页面加载，设备快照会补上
+        const n = state.devices.filter((d) => d.online).length;
         const dot = el("dot");
         dot.className = "dot " + (state.paused ? "paused" : n ? "on" : "");
         el("statusText").textContent = state.paused
@@ -645,26 +729,48 @@
           : "等待设备";
       }
 
-      function renderPeers() {
-        const box = el("peers");
-        el("peerCount").textContent = state.peers.length ? `${state.peers.length} 台` : "";
-        if (!state.peers.length) {
-          box.innerHTML = `<div class="empty">同一 WiFi 下的设备打开 ClipShare 就会自动出现在这里</div>`;
+      function renderDevices() {
+        const box = el("devices");
+        const list = state.devices;
+        const online = list.filter((d) => d.online).length;
+        el("peerCount").textContent = online ? `${online} 台在线` : "";
+        if (!list.length) {
+          box.innerHTML = `<div class="empty">还没有设备。在下面填对方的 IP 或主机名，两台都开着 ClipShare 就能连上。</div>`;
           return;
         }
-        box.innerHTML = state.peers
-          .map(
-            (p) => `
+        box.innerHTML = list
+          .map((d) => {
+            const sub = d.online ? "已连接 · 端到端加密" : d.addr || "未连接";
+            const right = d.online
+              ? `<div class="live">在线</div>`
+              : `<button class="btn" data-connect="${ESC(d.addr)}">连接</button>`;
+            return `
           <div class="peer">
-            <div class="avatar">${ESC(initials(p.name))}</div>
+            <div class="avatar">${ESC(initials(d.name))}</div>
             <div class="peer-main">
-              <div class="peer-name">${ESC(p.name)}</div>
-              <div class="peer-id">${ESC(p.short)} · 已加密</div>
+              <div class="peer-name">${ESC(d.name)}</div>
+              <div class="addr">${ESC(sub)}</div>
             </div>
-            <div class="live">在线</div>
-          </div>`
-          )
+            ${right}
+          </div>`;
+          })
           .join("");
+        box.querySelectorAll("[data-connect]").forEach((b) => {
+          b.onclick = () => doConnect(b.getAttribute("data-connect"));
+        });
+      }
+
+      async function doConnect(addr) {
+        const a = (addr || "").trim();
+        if (!a) {
+          toast("先填对方的 IP 或主机名", "warn");
+          el("addrInput").focus();
+          return;
+        }
+        if (await invoke("connect", { addr: a })) {
+          el("addrInput").value = "";
+          toast(`正在连接 ${a}…`);
+        }
       }
 
       function renderTransfers() {
@@ -732,6 +838,8 @@
       function closeModal() {
         el("modal-root").innerHTML = "";
         state.offerKey = null;
+        state.pairKey = null;
+        state.codeKey = null;
       }
 
       function showOffer(o) {
@@ -775,15 +883,16 @@
         await invoke("answer", { key, ok });
       }
 
+      // 被连入：显示配对码，让对面的使用者念给发起方
       function showPair(p) {
         state.pairKey = p.key;
         el("modal-root").innerHTML = `
           <div class="overlay">
             <div class="modal">
               <h2>「${ESC(p.name)}」请求连接</h2>
-              <p>请确认对方屏幕上显示的是同一个配对码</p>
+              <p>${ESC(p.addr || "")} · 请让发起方输入下面的 6 位码</p>
               <div class="code">${ESC(p.sas)}</div>
-              <div class="warnline">两端不一致说明有人正在中间劫持，务必拒绝。信任后不再询问。</div>
+              <div class="warnline">不是你主动发起的连接就拒绝。这个码对不上对方屏幕，说明中间有人在劫持。</div>
               <div class="actions">
                 <button class="btn" id="pairReject">拒绝</button>
                 <button class="btn primary" id="pairAccept">允许</button>
@@ -802,10 +911,69 @@
         await invoke("answer", { key, ok });
       }
 
+      // 主动连入：只给输入框，不给码——码得从对方屏幕上抄
+      function showCode(c) {
+        state.codeKey = c.key;
+        el("modal-root").innerHTML = `
+          <div class="overlay">
+            <div class="modal">
+              <h2>连接「${ESC(c.name)}」</h2>
+              <p>${ESC(c.addr || "")}</p>
+              <div class="warnline">在「${ESC(c.name)}」上会显示一个 6 位配对码，填到这里。对方的码和这里算出来的对不上，就说明中间有人在劫持。</div>
+              <input class="code-input" id="codeInput" inputmode="numeric" maxlength="6"
+                     placeholder="······" autocomplete="off" />
+              <div class="err-text" id="codeErr"></div>
+              <div class="actions">
+                <button class="btn" id="codeCancel">取消</button>
+                <button class="btn primary" id="codeOk">连接</button>
+              </div>
+            </div>
+          </div>`;
+        const input = el("codeInput");
+        input.focus();
+        input.oninput = () => {
+          input.value = input.value.replace(/\D/g, "").slice(0, 6);
+        };
+        input.onkeydown = (e) => {
+          if (e.key === "Enter") submitCode();
+        };
+        el("codeOk").onclick = () => submitCode();
+        el("codeCancel").onclick = () => answerCode(false);
+      }
+
+      function codeFail(msg) {
+        el("codeErr").textContent = msg;
+        const input = el("codeInput");
+        input.classList.add("err");
+        input.select();
+      }
+
+      async function submitCode() {
+        const key = state.codeKey;
+        if (!key) return;
+        const input = el("codeInput");
+        const code = input.value.trim();
+        if (code.length !== 6) {
+          codeFail("配对码是 6 位数字");
+          return;
+        }
+        const ok = await invoke("submit_code", { key, code });
+        if (ok) closeModal();
+        else codeFail("不对。再核对一下对方屏幕上那 6 位");
+      }
+
+      async function answerCode(ok) {
+        const key = state.codeKey;
+        if (!key) return;
+        closeModal();
+        await invoke("answer", { key, ok });
+      }
+
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
           if (state.offerKey) answerOffer(false);
           else if (state.pairKey) answerPair(false);
+          else if (state.codeKey) answerCode(false);
         }
         if (e.key === "Enter") {
           if (state.offerKey) answerOffer(true);
@@ -833,6 +1001,11 @@
       }
 
       el("inboxBtn").onclick = () => invoke("open_inbox").catch((e) => toast(String(e), "err"));
+
+      el("connectBtn").onclick = () => doConnect(el("addrInput").value);
+      el("addrInput").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") doConnect(el("addrInput").value);
+      });
 
       el("cleanBtn").onclick = async () => {
         el("cleanBtn").disabled = true;
@@ -864,8 +1037,11 @@
         });
         listen("peers", (e) => {
           state.peers = e.payload;
-          renderPeers();
           renderHeader();
+        });
+        listen("devices", (e) => {
+          state.devices = e.payload;
+          renderDevices();
         });
         listen("history", (e) => {
           state.history.unshift(e.payload);
@@ -897,6 +1073,7 @@
           if (state.offerKey) closeModal();
         });
         listen("pair-request", (e) => showPair(e.payload));
+        listen("pair-code", (e) => showCode(e.payload));
         listen("pair-done", () => closeModal());
         listen("paused", (e) => {
           state.paused = !!e.payload;
@@ -925,10 +1102,18 @@
         }
         syncPauseUi();
         renderHeader();
-        renderPeers();
+        renderDevices();
         renderHistory();
 
-        // 缓存占用也是快照型数据，事件可能已经发过了
+        // 设备列表与缓存都是快照型数据：引擎在 webview 起来之前就推送过，
+        // 事件没人接，这里主动拉一次
+        const devs = await invoke("get_devices");
+        if (Array.isArray(devs)) {
+          state.devices = devs;
+          renderDevices();
+          renderHeader();
+        }
+
         const c = await invoke("get_cache");
         if (c) {
           state.cache = c;

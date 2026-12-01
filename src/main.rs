@@ -4,6 +4,7 @@ mod cache;
 mod channel;
 mod clip;
 mod crypto;
+mod devices;
 mod engine;
 mod files;
 mod net;
@@ -31,8 +32,8 @@ clipshare — 局域网剪贴板共享
 环境变量
 CLIPSHARE_HOME            数据目录，默认 ~/.clipshare
 CLIPSHARE_NAME            设备显示名
-CLIPSHARE_PEERS           手动指定对端，如 192.168.1.7:48621
-CLIPSHARE_DISCOVERY_PORT  UDP 发现端口，默认 48620
+CLIPSHARE_PORT            监听端口，默认 48621（对方只填 IP 时用它）
+CLIPSHARE_PEERS           启动时主动连接的地址，逗号分隔，如 192.168.1.7
 CLIPSHARE_AUTO_ACCEPT_MB  小于该值自动接收，默认 20
 CLIPSHARE_AUTO_PAIR=1     自动接受配对（仅开发用，正式环境别有）
 CLIPSHARE_NO_SEND=1       只接收不同步出去（展示机 / 联调时定住方向）

@@ -1,4 +1,4 @@
-# 双实例冒烟测试（Windows）：同一台机器上一收一发，验证发现 → 配对 → 文本 → 文件。
+# 双实例冒烟测试（Windows）：同一台机器上一收一发，验证按地址连接 → 文本 → 文件。
 #
 #   powershell -ExecutionPolicy Bypass -File tools\smoke.ps1
 #   powershell -File tools\smoke.ps1 -Bin C:\path\to\clipshare.exe
@@ -44,9 +44,12 @@ function Wait-Log([string]$Path, [string]$Pattern, [int]$Seconds) {
     return $false
 }
 
-function Start-Peer([string]$Name, [string]$ClipHome, [string]$Log, [switch]$NoSend) {
+function Start-Peer([string]$Name, [string]$ClipHome, [string]$Log, [int]$Port, [string]$Peers = "", [switch]$NoSend) {
     $env:CLIPSHARE_HOME = $ClipHome
     $env:CLIPSHARE_NAME = $Name
+    $env:CLIPSHARE_PORT = "$Port"
+    # 客户端模式：启动时按地址主动连（界面上是用户自己点「连接」）
+    if ($Peers) { $env:CLIPSHARE_PEERS = $Peers } else { Remove-Item Env:CLIPSHARE_PEERS -ErrorAction SilentlyContinue }
     $env:CLIPSHARE_AUTO_PAIR = "1"
     $env:CLIPSHARE_AUTO_ACCEPT_MB = "500"
     if ($NoSend) { $env:CLIPSHARE_NO_SEND = "1" }
@@ -67,20 +70,22 @@ try {
     Write-Host "工作区  $work"
     Write-Host ""
 
-    Start-Peer "接收端" $B (Join-Path $work "b.log") -NoSend | Out-Null
-    Start-Sleep -Seconds 1
-    Start-Peer "发送端" $A (Join-Path $work "a.log") | Out-Null
+    Start-Peer "接收端" $B (Join-Path $work "b.log") -Port 48641 -NoSend | Out-Null
+    Start-Sleep -Seconds 2
+    Start-Peer "发送端" $A (Join-Path $work "a.log") -Port 48642 -Peers "127.0.0.1:48641" | Out-Null
 
     $aLog = Join-Path $work "a.log"
     $bLog = Join-Path $work "b.log"
 
-    # ---------- 1. 发现与配对 ----------
+    # ---------- 1. 按地址连接 ----------
+    # 没有局域网自动发现：发送端是拿着 127.0.0.1:48641 主动拨过来的。
+    # 配对码的输入流程由 shell 版覆盖（Windows 这版用 AUTO_PAIR 跳过交互）。
     if (Wait-Log $aLog "当前在线 1" 25) {
-        Pass "发现：发送端看到 1 台设备"
+        Pass "连接：填地址后连上 1 台"
     } else {
-        Fail "发现：25 秒内没看到对端"
+        Fail "连接：25 秒内没连上"
         Get-Content $aLog -ErrorAction SilentlyContinue | Select-Object -Last 15
-        throw "发现阶段失败，后面没有意义"
+        throw "连接阶段失败，后面没有意义"
     }
 
     # ---------- 2. 文本 ----------

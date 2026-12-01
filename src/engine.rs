@@ -9,7 +9,9 @@ use crate::clip::ClipContent;
 use crate::files;
 use crate::net::{self, Peer, Peers};
 use crate::proto::{FileEntry, Msg};
-use crate::ui::{CacheInfo, EntryInfo, HistoryItem, OfferInfo, Progress, StateInfo, Ui};
+use crate::ui::{
+    CacheInfo, DeviceInfo, EntryInfo, HistoryItem, OfferInfo, Progress, StateInfo, Ui,
+};
 
 use anyhow::Result;
 use clipboard_rs::{Clipboard, ClipboardContext};
@@ -25,7 +27,10 @@ use std::time::{Duration, Instant};
 
 pub enum Event {
     ClipboardChanged,
-    Discovered(net::Discovered),
+    /// 正在向某个地址发起连接（面板上给个「连接中」）
+    Connecting(String),
+    /// 连不上：地址错、端口没开、握手失败、配对被拒
+    ConnectFailed(String, String),
     PeerUp(String, String),
     PeerDown(String),
     PeerMsg(Arc<Peer>, Msg),
@@ -38,7 +43,9 @@ pub struct Config {
     pub home: PathBuf,
     pub name: String,
     pub device_id: String,
-    pub discovery_port: u16,
+    /// 监听端口。对方只填 IP 时用它去连，所以必须固定。
+    pub port: u16,
+    /// 启动时主动连接的地址（脚本 / 联调用；界面上是用户自己点）
     pub peers: Vec<String>,
     pub auto_accept: u64,
     pub auto_pair: bool,
@@ -58,10 +65,10 @@ impl Config {
         let device_id = load_or_create_id(&home);
         let name = std::env::var("CLIPSHARE_NAME")
             .unwrap_or_else(|_| format!("device-{}", &device_id[..device_id.len().min(8)]));
-        let discovery_port = std::env::var("CLIPSHARE_DISCOVERY_PORT")
+        let port = std::env::var("CLIPSHARE_PORT")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(48620);
+            .unwrap_or(48621);
         let peers = std::env::var("CLIPSHARE_PEERS")
             .map(|s| {
                 s.split(',')
@@ -84,7 +91,7 @@ impl Config {
             home,
             name,
             device_id,
-            discovery_port,
+            port,
             peers,
             auto_accept: auto_mb * 1024 * 1024,
             auto_pair,
@@ -153,6 +160,8 @@ struct State {
     cfg: Config,
     ctx: ClipboardContext,
     peers: Arc<Peers>,
+    /// 用户手动添加过的设备地址（列表展示用；信任关系在 TrustStore 里）
+    devices: Arc<Mutex<crate::devices::DeviceStore>>,
     inbox_root: PathBuf,
     last_hash: Option<String>,
     pending_blob: HashMap<String, BlobCtx>,
@@ -231,6 +240,47 @@ impl State {
             })
             .collect();
         self.ui.peers(list);
+    }
+
+    /// 面板上的设备列表：手动加过的地址 ∪ 当前在线但没记录过的对端。
+    ///
+    /// 地址只是「上次连通用过的」，不是自动发现的——没有任何东西会往这里
+    /// 偷偷塞一个你没连过的设备。
+    fn push_devices(&self) {
+        let online: Vec<(String, String)> = self
+            .peers
+            .all()
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+
+        let mut list: Vec<DeviceInfo> = Vec::new();
+        {
+            let store = self.devices.lock().unwrap();
+            for d in &store.devices {
+                let is_online = !d.id.is_empty() && online.iter().any(|(id, _)| *id == d.id);
+                list.push(DeviceInfo {
+                    name: d.name.clone(),
+                    addr: d.addr.clone(),
+                    id: d.id.clone(),
+                    online: is_online,
+                });
+            }
+        }
+
+        // 对方主动连进来、而本地还没记过地址的设备，也要出现在列表里，
+        // 否则会「明明连着却看不到是哪台」。
+        for (id, name) in online {
+            if !list.iter().any(|d| d.id == id) {
+                list.push(DeviceInfo {
+                    name,
+                    addr: String::new(),
+                    id,
+                    online: true,
+                });
+            }
+        }
+        self.ui.devices(list);
     }
 
     /// 剪贴板变更事件可能比内容就绪更早到：很多应用会先 clear 再写入，
@@ -846,30 +896,47 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
 
     let identity = Arc::new(crate::crypto::Identity::load_or_create(&cfg.home)?);
     let trust = Arc::new(Mutex::new(crate::crypto::TrustStore::load(&cfg.home)));
+    let devices = Arc::new(Mutex::new(crate::devices::DeviceStore::load(&cfg.home)));
     let public = crate::crypto::hex_encode(&identity.public);
     let trusted = trust.lock().unwrap().peers.len();
+
+    // 固定端口：对方只填 IP 时要用它补全。被占用（比如上一次没退干净）时
+    // 退回随机端口——此时只有「别人填 ip:port」能连进来，界面上会把实际端口显示出来。
+    let listener = match TcpListener::bind(("0.0.0.0", cfg.port)) {
+        Ok(l) => l,
+        Err(e) => {
+            ui.toast(
+                "warn",
+                &format!(
+                    "端口 {} 用不了（{e}），改用随机端口，需要对方填 地址:端口",
+                    cfg.port
+                ),
+            );
+            TcpListener::bind("0.0.0.0:0")?
+        }
+    };
+    let tcp_port = listener.local_addr()?.port();
 
     let net_ctx = net::NetCtx {
         identity,
         trust,
+        devices: devices.clone(),
         ui: ui.clone(),
         home: cfg.home.clone(),
         my_id: cfg.device_id.clone(),
         my_name: cfg.name.clone(),
         auto_pair: cfg.auto_pair,
+        port: tcp_port,
         peers: peers.clone(),
         tx: tx.clone(),
     };
-
-    let listener = TcpListener::bind("0.0.0.0:0")?;
-    let tcp_port = listener.local_addr()?.port();
 
     ui.state(StateInfo {
         name: cfg.name.clone(),
         id: cfg.device_id.clone(),
         public,
         port: tcp_port,
-        discovery_port: cfg.discovery_port,
+        endpoint: net::local_endpoint(tcp_port),
         auto_accept_mb: ui.auto_accept() / 1048576,
         paused: ui.paused(),
         trusted,
@@ -877,12 +944,10 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
     });
 
     net::accept_loop(listener, net_ctx.clone())?;
-    net::spawn_discovery(cfg.discovery_port, tcp_port, net_ctx.clone())?;
+    // 没有局域网自动发现：只在显式给了地址时才拨号（脚本、联调），
+    // 正常使用是用户在面板里点「连接」。
     for spec in &cfg.peers {
-        match net::parse_peer(spec) {
-            Ok(addr) => net::connect(addr, net_ctx.clone()),
-            Err(e) => eprintln!("  地址无效 {}: {e}", spec),
-        }
+        net::dial(spec, net_ctx.clone());
     }
 
     let (clip_tx, clip_rx) = mpsc::channel::<()>();
@@ -908,6 +973,7 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
             cfg,
             ctx,
             peers,
+            devices,
             inbox_root,
             last_hash: None,
             pending_blob: HashMap::new(),
@@ -926,6 +992,8 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
             last_poll: Instant::now(),
         };
         state.prime();
+        // 面板一打开就能看到上次加过的设备，不用等连上谁
+        state.push_devices();
         // 先把上次运行留下的占用报上去，面板一打开就有数字
         let st = cache::stats(&state.inbox_root);
         state.ui.cache(CacheInfo {
@@ -942,37 +1010,28 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
                 Ok(ev) => match ev {
                     Event::ClipboardChanged => state.on_clipboard_changed(),
 
-                    Event::Discovered(d) => {
-                        if state.peers.all().iter().any(|p| p.id == d.device_id) {
-                            continue;
-                        }
-                        // 只由 id 较小的一方发起，避免双方同时连接产生两条链路
-                        if state.cfg.device_id >= d.device_id {
-                            continue;
-                        }
-                        // 同一台设备会从局域网地址和回环地址各广播一次，必须按设备 id 去重，
-                        // 否则会对同一个对端发起两条连接、弹两次配对框
-                        let now = Instant::now();
-                        if let Some(t) = state.attempted.get(&d.device_id) {
-                            if now.duration_since(*t) < Duration::from_secs(60) {
-                                continue;
-                            }
-                        }
-                        state.attempted.insert(d.device_id.clone(), now);
-                        println!("[发现] {} @ {}", d.name, d.addr);
-                        net::connect(d.addr, net_ctx.clone());
+                    Event::Connecting(addr) => {
+                        println!("[连接] 正在连接 {}", addr);
+                        state.ui.toast("info", &format!("正在连接 {addr}…"));
+                    }
+
+                    Event::ConnectFailed(addr, why) => {
+                        println!("[连接] {} 失败：{}", addr, why);
+                        state.ui.toast("err", &format!("连不上 {addr}：{why}"));
                     }
 
                     Event::PeerUp(id, name) => {
                         println!("[连接] {} ({})", name, id);
                         state.ui.toast("info", &format!("已连接 {}", name));
                         state.push_peers();
+                        state.push_devices();
                     }
 
                     Event::PeerDown(id) => {
                         println!("[断开] {}", id);
                         state.drop_peer_state(&id);
                         state.push_peers();
+                        state.push_devices();
                     }
 
                     Event::PeerMsg(peer, msg) => state.on_msg(&peer, msg),
@@ -1018,6 +1077,19 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
                     }
                 },
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // 用户在面板里点了「连接」：统一在这里发起，同一地址 5 秒内只拨一次，
+                    // 免得连点弹出好几个配对框。
+                    for spec in state.ui.take_connect_requests() {
+                        let now = Instant::now();
+                        if let Some(t) = state.attempted.get(&spec) {
+                            if now.duration_since(*t) < Duration::from_secs(5) {
+                                continue;
+                            }
+                        }
+                        state.attempted.insert(spec.clone(), now);
+                        net::dial(&spec, net_ctx.clone());
+                    }
+
                     let p = state.ui.paused();
                     if state.paused && !p {
                         // 恢复同步时把当前剪贴板当作基线，否则会立刻把暂停期间的旧内容推出去
