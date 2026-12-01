@@ -229,7 +229,6 @@ fn open_path(p: &std::path::Path) -> std::io::Result<()> {
 pub fn run() -> anyhow::Result<()> {
     let cfg = Config::from_env();
     let prompter = Arc::new(Prompter::default());
-    let home = cfg.home.clone();
 
     let builder = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -251,13 +250,16 @@ pub fn run() -> anyhow::Result<()> {
             build_tray(&handle, ui.clone())?;
             engine::start(cfg.clone(), ui.clone(), prompter.clone())?;
 
-            // 首次启动把面板亮出来，否则用户从终端启动后什么也看不到
-            let forced = std::env::var("CLIPSHARE_SHOW")
+            // 每次启动都亮面板。
+            //
+            // 这里原先用「首次启动」标记（~/.clipshare/welcomed）来决定要不要显示，
+            // 后果是第二次以后启动窗口默认隐藏、桌面上什么都不出现——用户双击图标
+            // 看到的就是「没有反应」。剪贴板工具常驻托盘不假，但「用户主动启动」
+            // 和「开机自启」是两件事：前者必须给反馈，后者才应该安静。
+            let hide_on_start = std::env::var("CLIPSHARE_HIDE_ON_START")
                 .map(|v| v == "1")
                 .unwrap_or(false);
-            let marker = home.join("welcomed");
-            if forced || !marker.exists() {
-                let _ = std::fs::write(&marker, b"1");
+            if !hide_on_start {
                 show_window(&handle);
             }
             Ok(())
@@ -271,7 +273,14 @@ pub fn run() -> anyhow::Result<()> {
         });
 
     let app = builder.build(tauri::generate_context!())?;
-    app.run(|_app, _event| {});
+    app.run(|app, event| {
+        // macOS：窗口被关掉后会收进托盘，之后再点 Dock 图标或从访达「打开」，
+        // 系统只会发 Reopen 事件，不处理的话就是「应用活着，但怎么点都看不到界面」——
+        // 用户只能去翻菜单栏那个不起眼的托盘图标。这里把它接回面板。
+        if let tauri::RunEvent::Reopen { .. } = event {
+            show_window(app);
+        }
+    });
     Ok(())
 }
 

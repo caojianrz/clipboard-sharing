@@ -33,13 +33,23 @@ cargo build --no-default-features
 
 # 完整托盘版本
 cargo build --release
+
+# macOS：再打成可双击的 .app
+bash tools/bundle_macos.sh     # 产物 target/release/ClipShare.app
 ```
+
+**`cargo build --release` 不会生成 macOS 应用**，只有一个裸的可执行文件
+`target/release/clipshare`。双击它等于让终端去跑一段程序：没有 Dock 图标、没有
+Bundle ID、窗口也抢不到前台，看起来就是「点了没反应」。要双击启动就用
+`tools/bundle_macos.sh` 组装 `.app`（或者用 `cargo tauri build`，两者产物等价）。
 
 Linux 需要 `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev`。
 
 ## 用法
 
-直接运行即可，进程常驻托盘。首次连接会弹出 6 位配对码，两端数字一致才允许信任。
+直接运行即可，进程常驻托盘。启动时会把面板亮出来，关掉面板只是收进托盘；
+点 Dock 图标、菜单栏图标或托盘菜单「打开面板」都能叫回来。首次连接会弹出 6 位配对码，
+两端数字一致才允许信任。
 
 ```bash
 clipshare                  # 托盘界面
@@ -59,6 +69,7 @@ clipshare --gc --dry       # 只看缓存会清掉什么
 | `CLIPSHARE_PEERS` | 手动指定对端，如 `192.168.1.7:48621` |
 | `CLIPSHARE_AUTO_ACCEPT_MB` | 小于该值自动接收，默认 20 |
 | `CLIPSHARE_CACHE_TTL_HOURS` | 收件箱保留小时数，默认 24 |
+| `CLIPSHARE_HIDE_ON_START=1` | 启动只驻留托盘、不弹面板（开机自启用） |
 | `CLIPSHARE_DEBUG=1` | 打印每次剪贴板事件，排查「复制了没反应」 |
 
 完整列表见 `clipshare --help`。

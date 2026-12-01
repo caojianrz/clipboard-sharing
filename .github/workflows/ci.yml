@@ -72,3 +72,15 @@ jobs:
 
       - name: 编译托盘版本
         run: cargo build
+
+      # 「能不能双击」取决于 .app 这一层，cargo build 只给裸二进制。
+      # 在 CI 里真组装一次并校验，免得 Info.plist、图标、签名哪天悄悄坏掉
+      # 而本地又没人双击过。
+      - name: 组装 .app（macOS）
+        if: runner.os == 'macOS'
+        run: |
+          bash tools/bundle_macos.sh
+          APP=target/release/ClipShare.app
+          test -x "$APP/Contents/MacOS/ClipShare"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist"
+          codesign --verify --strict "$APP"

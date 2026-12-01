@@ -36,7 +36,7 @@ CLIPSHARE_DISCOVERY_PORT  UDP 发现端口，默认 48620
 CLIPSHARE_AUTO_ACCEPT_MB  小于该值自动接收，默认 20
 CLIPSHARE_AUTO_PAIR=1     自动接受配对（仅开发用，正式环境别有）
 CLIPSHARE_NO_SEND=1       只接收不同步出去（展示机 / 联调时定住方向）
-CLIPSHARE_SHOW=1          启动时强制显示窗口
+CLIPSHARE_HIDE_ON_START=1  启动时不显示面板，只驻留托盘（开机自启用）
 CLIPSHARE_CACHE_TTL_HOURS 收件箱保留小时数，默认 24
 CLIPSHARE_CACHE_MAX_MB    收件箱容量上限，默认 2048
 CLIPSHARE_GC_INTERVAL_SEC 后台清理间隔秒数，默认 300

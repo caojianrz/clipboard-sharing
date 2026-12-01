@@ -94,3 +94,39 @@ cargo build --release
 | 复制文件时对端收到一行路径文字 | 读文件列表抢在写入完成前，`get_files()` 返回空 → 降级读文本，把兜底的路径串当正文发了 |
 | 偶发「复制了没反应」 | 剪贴板监听漏事件（macOS 上文件变更收到、紧接着的文本变更没回调）；主循环加了 2 秒一次的只读文本轮询兜底 |
 | 冒烟脚本报「全部通过」但其实没跑 | PowerShell 参数名撞了只读自动变量 `$home`，异常被吞；改成 `Stop` + 检查项计数 |
+
+## macOS：为什么「编译完双击打不开」
+
+实机上踩到的两个独立问题，都会表现成同一句话——**双击了，界面不出来**。
+
+### 1. `cargo build --release` 不产出 macOS 应用
+
+`target/release/clipshare` 是个裸 Mach-O。双击它等于让终端执行一段程序：
+没有 `Info.plist`（拿不到 Bundle ID、图标、版本号）、没有 Dock 图标、
+窗口抢不到前台，LaunchServices 里只算一个后台进程。看起来就是「点了没反应」。
+
+`tools/bundle_macos.sh` 把它组装成 `target/release/ClipShare.app`：
+`Contents/MacOS/ClipShare` + `Contents/Resources/AppIcon.icns` + `Info.plist`，
+最后 ad-hoc 签名。等价于 `cargo tauri build` 的 Mac 产物，只是不依赖额外工具。
+
+### 2. 面板只在「首次启动」显示
+
+原先是「`~/.clipshare/welcomed` 不存在才亮面板」，于是第二次以后启动，
+进程起来了、托盘图标也有了，桌面上却什么都没有——用户能看到的只有「没反应」。
+现在改成**每次启动都亮面板**，只有显式设 `CLIPSHARE_HIDE_ON_START=1`
+（开机自启场景）才静默驻留。
+
+### 3. 关掉面板后如何回来
+
+关窗口 = 收进托盘（同步不中断），这没问题；问题是不接住 macOS 的 `Reopen` 事件时，
+**点 Dock 图标也回不来**，只能去翻菜单栏那个很小的托盘图标。
+`app.run` 里补了 `RunEvent::Reopen → show_window`。
+
+### 验证方式
+
+```bash
+bash tools/bundle_macos.sh
+open target/release/ClipShare.app        # 等价于双击
+# 确认进程真被当成前台应用登记：
+lsappinfo list | grep -A3 ClipShare      # type="Foreground" fileType="APPL"
+```
