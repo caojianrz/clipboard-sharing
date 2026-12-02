@@ -80,6 +80,15 @@ pub struct Progress {
     pub total: u64,
 }
 
+/// 发送方已发出、还在等对端确认的文件清单。
+/// 界面上要能看见它、并且能取消——否则用户只能干等 3 分钟。
+#[derive(Serialize, Clone)]
+pub struct Outgoing {
+    pub id: String,
+    pub count: usize,
+    pub total: u64,
+}
+
 #[derive(Serialize, Clone)]
 pub struct CacheInfo {
     pub entries: usize,
@@ -93,9 +102,18 @@ pub trait Ui: Send + Sync + 'static {
     fn state(&self, s: StateInfo);
     fn peers(&self, list: Vec<PeerInfo>);
     fn history(&self, h: HistoryItem);
+    /// 给某条已有的同步记录补一句结果（「已被新的复制替换」「对方拒绝」…）。
+    /// 记录是追加式的，事后才有结论，所以单独给一个通道。
+    fn history_note(&self, id: &str, note: &str);
     fn offer(&self, o: OfferInfo);
-    /// 关掉确认框（用户回答、对端拒绝、超时都会走到这里）
+    /// 关掉确认框（用户回答、对端撤回、超时都会走到这里）。`id` 必须匹配，别误伤别的弹窗。
     fn offer_done(&self, id: &str);
+    /// 发送方：清单已发出，等对端确认
+    fn offer_sent(&self, o: Outgoing);
+    /// 发送方：这次等待结束（对方接收/拒绝、被新的复制替换、用户取消、超时）
+    fn offer_settled(&self, id: &str);
+    /// 用户在面板上点了「取消发送」。取走即清空。
+    fn take_cancel_requests(&self) -> Vec<String>;
     fn progress(&self, p: Progress);
     fn toast(&self, level: &str, text: &str);
     /// 主动连入时用：让对方读出「被连的那台机器」屏幕上显示的配对码并输入。
@@ -156,6 +174,10 @@ impl Ui for CliUi {
         println!("[{arrow}] {}  {}", h.title, h.meta);
     }
 
+    fn history_note(&self, _id: &str, note: &str) {
+        println!("      ↳ {note}");
+    }
+
     fn offer(&self, o: OfferInfo) {
         println!(
             "[接收] {} 想发送 {} 个文件 / {:.1} MB",
@@ -176,6 +198,20 @@ impl Ui for CliUi {
     }
 
     fn offer_done(&self, _id: &str) {}
+
+    fn offer_sent(&self, o: Outgoing) {
+        println!(
+            "[等待] 已发出 {} 个文件的清单（{}），等对方确认",
+            o.count,
+            crate::cache::human(o.total)
+        );
+    }
+
+    fn offer_settled(&self, _id: &str) {}
+
+    fn take_cancel_requests(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     fn progress(&self, p: Progress) {
         let pct = if p.total > 0 {

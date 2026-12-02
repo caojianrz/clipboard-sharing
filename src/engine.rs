@@ -136,25 +136,45 @@ fn load_or_create_id(home: &PathBuf) -> String {
     id
 }
 
+/// 用户对「要不要收这批文件」的回答。
+///
+/// 四种结果必须分开：超时、被发起方撤回都不能冒充「用户点了拒绝」，
+/// 否则界面上会冒出用户根本没做过的操作。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Answer {
+    Accept,
+    Reject,
+    /// 一直没人处理（收件方的计时器到了）
+    Timeout,
+    /// 发起方撤回了这条提议
+    Cancelled,
+}
+
 /// 需要用户回答的提问（文件接收、设备配对）都登记在这里。
 /// 登记必须发生在弹框之前，否则用户点得快，答案会先于登记到达而丢失。
 #[derive(Default)]
 pub struct Prompter {
-    map: Mutex<HashMap<String, mpsc::Sender<bool>>>,
+    map: Mutex<HashMap<String, mpsc::Sender<Answer>>>,
 }
 
 impl Prompter {
-    pub fn register(&self, key: &str) -> mpsc::Receiver<bool> {
+    pub fn register(&self, key: &str) -> mpsc::Receiver<Answer> {
         let (tx, rx) = mpsc::channel();
         self.map.lock().unwrap().insert(key.to_string(), tx);
         rx
     }
 
-    /// 返回 false 表示这个 key 已经超时或不存在（避免重复回答）。
+    /// 配对码之类只关心「是/否」的提问。返回 false 表示这个 key 已经超时或不存在。
     pub fn answer(&self, key: &str, ok: bool) -> bool {
+        let v = if ok { Answer::Accept } else { Answer::Reject };
+        self.answer_with(key, v)
+    }
+
+    /// 返回 false 表示这个 key 已经回答过（或已超时），调用方据此避免重复动作。
+    pub fn answer_with(&self, key: &str, v: Answer) -> bool {
         let tx = self.map.lock().unwrap().remove(key);
         match tx {
-            Some(tx) => tx.send(ok).is_ok(),
+            Some(tx) => tx.send(v).is_ok(),
             None => false,
         }
     }
@@ -178,6 +198,14 @@ struct ImageBuf {
     data: Vec<u8>,
 }
 
+/// 已发出、还没等到确认的文件清单。
+/// 带时间戳是因为对端可能一直不回答、也可能悄悄掉线，
+/// 没有期限的话这条记录会永远挂在内存里。
+struct Outbox {
+    entries: Vec<(FileEntry, PathBuf)>,
+    at: Instant,
+}
+
 struct State {
     cfg: Config,
     ctx: ClipboardContext,
@@ -191,7 +219,10 @@ struct State {
     sinks: HashMap<String, files::FileSink>,
     /// offer id → 对端设备 id。对端断开时要据此把没传完的 sink 放掉
     sink_peer: HashMap<String, String>,
-    outbox: HashMap<String, Vec<(FileEntry, PathBuf)>>,
+    /// 收件方：已经弹框、还在等用户处理的提议，用来做超时清理
+    offer_at: HashMap<String, Instant>,
+    /// 发送方：已发出清单、等对端确认
+    outbox: HashMap<String, Outbox>,
     attempted: HashMap<String, Instant>,
     ui: Arc<dyn Ui>,
     prompter: Arc<Prompter>,
@@ -348,8 +379,10 @@ impl State {
         for id in dead {
             self.sink_peer.remove(&id);
             self.sinks.remove(&id);
-            // 唤醒还在等用户确认的线程，它会自己回 FileReject
-            self.prompter.answer(&id, false);
+            self.offer_at.remove(&id);
+            // 唤醒还在等用户确认的线程，但按「撤回」处理：对端都没了，
+            // 既不该回 FileReject，也不该弹「已拒绝」——用户什么都没点。
+            self.prompter.answer_with(&id, Answer::Cancelled);
             self.ui.offer_done(&id);
         }
         if n > 0 {
@@ -433,30 +466,63 @@ impl State {
                 }
                 self.last_hash = Some(hash);
 
+                // 上一次还没被确认的清单先撤回：剪贴板已经换成这批文件了，
+                // 对方这时候再点「接收」拿到的是一份过期内容。
+                self.cancel_pending("又复制了新的文件", "已被新的复制替换");
+
                 let total: u64 = entries.iter().map(|(e, _)| e.size).sum();
                 let count = entries.iter().filter(|(e, _)| !e.dir).count();
                 let id = crate::clip::new_id("files");
+                let online = !self.peers.all().is_empty();
                 println!(
-                    "[发出] 文件清单 {} 个文件 / {:.1} MB，等待对端确认（不预取）",
+                    "[发出] 文件清单 {} 个文件 / {:.1} MB，{}",
                     count,
-                    total as f64 / 1048576.0
+                    total as f64 / 1048576.0,
+                    if online {
+                        "等待对端确认（不预取）"
+                    } else {
+                        "当前没有已连接的设备，只记本地记录"
+                    }
                 );
                 self.ui.history(HistoryItem {
-                    id: crate::clip::new_id("h"),
+                    // 用清单 id 当记录 id：后面「被替换 / 被拒绝 / 超时」还要回来改这条
+                    id: id.clone(),
                     kind: "files".into(),
                     dir: "out".into(),
                     title: format!("{} 个文件", count),
-                    meta: format!("{}，已发送清单", human_size(total)),
+                    meta: format!(
+                        "{}，{}",
+                        human_size(total),
+                        if online {
+                            "已发送清单"
+                        } else {
+                            "没有已连接的设备"
+                        }
+                    ),
                     ts: now_ms(),
                 });
+                if !online {
+                    // 没有对端时不要把清单挂在 outbox 里：没人会来确认，只会一直占着
+                    self.ui
+                        .toast("warn", "没有已连接的设备，这批文件没有发出去");
+                    return;
+                }
 
                 self.outbox.insert(
                     id.clone(),
-                    entries
-                        .iter()
-                        .map(|(e, p)| (e.clone(), p.clone()))
-                        .collect(),
+                    Outbox {
+                        entries: entries
+                            .iter()
+                            .map(|(e, p)| (e.clone(), p.clone()))
+                            .collect(),
+                        at: Instant::now(),
+                    },
                 );
+                self.ui.offer_sent(crate::ui::Outgoing {
+                    id: id.clone(),
+                    count,
+                    total,
+                });
                 self.broadcast(&Msg::FileOffer {
                     id,
                     total,
@@ -563,10 +629,12 @@ impl State {
                     println!("[发送] {} 拒绝了文件传输", peer.name);
                     self.ui
                         .toast("warn", &format!("{} 拒绝了文件传输", peer.name));
-                    self.ui.offer_done(&id);
+                    self.ui.offer_settled(&id);
+                    self.ui.history_note(&id, "对方拒绝");
                 }
             }
 
+            Msg::FileCancel { id } => self.on_cancel(&id),
             Msg::FileBegin { id, index, .. } => {
                 if let Some(sink) = self.sinks.get_mut(&id) {
                     if let Err(e) = sink.begin_file(index) {
@@ -698,6 +766,7 @@ impl State {
         // 大文件：弹原生确认框，用户点了才回 FileAccept。
         // 录屏/远程协助时最容易踩的坑，所以提示语里必须点名「现在粘贴会是旧内容」。
         let rx = self.prompter.register(&id);
+        self.offer_at.insert(id.clone(), Instant::now());
         self.ui.offer(OfferInfo {
             id: id.clone(),
             peer: peer.name.clone(),
@@ -721,29 +790,143 @@ impl State {
         let id2 = id.clone();
         let peer_name = peer.name.clone();
         thread::spawn(move || {
-            let ok = rx.recv_timeout(Duration::from_secs(180)).unwrap_or(false);
+            // 190 秒是兜底：正常情况下主循环的 expire_offers 会在 180 秒时先给出 Timeout
+            let verdict = rx
+                .recv_timeout(Duration::from_secs(190))
+                .unwrap_or(Answer::Timeout);
             pr.forget(&id2);
             ui.offer_done(&id2);
-            let msg = if ok {
-                ui.progress(Progress {
-                    id: id2.clone(),
-                    dir: "in".into(),
-                    done: 0,
-                    total,
-                });
-                Msg::FileAccept { id: id2.clone() }
-            } else {
-                ui.toast("warn", &format!("已拒绝 {} 的文件传输", peer_name));
-                Msg::FileReject { id: id2.clone() }
-            };
-            let _ = p.send(&msg);
+            match verdict {
+                Answer::Accept => {
+                    ui.progress(Progress {
+                        id: id2.clone(),
+                        dir: "in".into(),
+                        done: 0,
+                        total,
+                    });
+                    let _ = p.send(&Msg::FileAccept { id: id2 });
+                }
+                Answer::Reject => {
+                    ui.toast("warn", &format!("已拒绝 {} 的文件传输", peer_name));
+                    let _ = p.send(&Msg::FileReject { id: id2 });
+                }
+                Answer::Timeout => {
+                    ui.toast(
+                        "warn",
+                        &format!("{} 发来的文件超过 3 分钟没处理，已放弃", peer_name),
+                    );
+                    // 不能回 FileReject：对面会以为用户点了「拒绝」。撤回才是实话。
+                    let _ = p.send(&Msg::FileCancel { id: id2 });
+                }
+                // 对方已经撤回了，这里不能再回 FileReject——那会让发起方以为用户点了拒绝
+                Answer::Cancelled => {}
+            }
         });
     }
 
+    /// 收到 FileCancel 要按自己的角色分别处理：
+    /// - 发送方：对端放弃/超时了，这条清单不会再有人确认，收掉等待中的记录
+    /// - 接收方：对端撤回了提议，关掉对应确认框并清掉半截目录
+    fn on_cancel(&mut self, id: &str) {
+        if self.outbox.remove(id).is_some() {
+            self.ui.offer_settled(id);
+            self.ui.history_note(id, "对方没有接收");
+            self.ui.toast("warn", "对方没有处理这批文件，没有发出去");
+            println!("[发送] 对端放弃了这条文件清单（超时或已撤回）");
+        }
+        // 已经回答过（开始传了）就不再理会：那次传输还是有效的
+        if !self.prompter.answer_with(id, Answer::Cancelled) {
+            return;
+        }
+        self.offer_at.remove(id);
+        if self.sinks.remove(id).is_some() {
+            self.sink_peer.remove(id);
+            let dir = self.inbox_root.join(id);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        self.ui.offer_done(id);
+        println!("[接收] 对方撤回了这次传输（后来又复制了别的内容），已清理未完成的目录");
+    }
+
+    /// 发送方：把还没被确认的清单全部撤回。
+    /// 剪贴板的语义是「最后复制的那份有效」，旧清单挂着只会让人点开一个过期确认框。
+    fn cancel_pending(&mut self, why: &str, note: &str) {
+        if self.outbox.is_empty() {
+            return;
+        }
+        let stale: Vec<String> = self.outbox.drain().map(|(id, _)| id).collect();
+        for id in &stale {
+            self.broadcast(&Msg::FileCancel { id: id.clone() });
+            self.ui.offer_settled(id);
+            self.ui.history_note(id, note);
+        }
+        println!(
+            "[发送] {} 条还没确认的文件清单已撤回（{}）",
+            stale.len(),
+            why
+        );
+    }
+
+    /// 发送方：等太久或对端已经全掉线，清单不可能再被确认了。
+    fn expire_outbox(&mut self) {
+        let dead: Vec<String> = self
+            .outbox
+            .iter()
+            .filter(|(_, ob)| ob.at.elapsed() >= Duration::from_secs(180))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let n = dead.len();
+        for id in dead {
+            self.outbox.remove(&id);
+            self.ui.offer_settled(&id);
+            self.ui.history_note(&id, "对方 3 分钟没有确认");
+        }
+        if n > 0 {
+            println!("[发送] {} 条文件清单 3 分钟没等到确认，已放弃", n);
+            self.ui
+                .toast("warn", "对方 3 分钟没有确认，这批文件没有发出去");
+        }
+        if self.outbox.is_empty() {
+            return;
+        }
+        if self.peers.all().is_empty() {
+            self.cancel_pending("对端已断开", "已断开，没有发出去");
+        }
+    }
+
+    /// 收件方：确认框开太久没人理。超时不能复用「用户拒绝」的文案。
+    fn expire_offers(&mut self) {
+        let dead: Vec<String> = self
+            .offer_at
+            .iter()
+            .filter(|(_, t)| t.elapsed() >= Duration::from_secs(180))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in dead {
+            self.offer_at.remove(&id);
+            if !self.prompter.answer_with(&id, Answer::Timeout) {
+                continue;
+            }
+            if self.sinks.remove(&id).is_some() {
+                self.sink_peer.remove(&id);
+                let dir = self.inbox_root.join(&id);
+                let _ = fs::remove_dir_all(&dir);
+            }
+            self.ui.offer_done(&id);
+            println!("[接收] 提议 3 分钟没处理，已放弃并清理");
+        }
+    }
+
     fn on_accept(&mut self, peer: &Arc<Peer>, id: String) {
-        let Some(entries) = self.outbox.remove(&id) else {
+        let Some(ob) = self.outbox.remove(&id) else {
+            // 我们已经把这条撤回了（对方点「接收」时刚好赶上新的复制）。
+            // 得告诉它一声，否则它会守着半截目录等一份永远不来的数据。
+            println!("[发送] 收到一个已经被撤回的确认，回送给对端清理");
+            let _ = peer.send(&Msg::FileCancel { id });
             return;
         };
+        self.ui.offer_settled(&id);
+        let entries = ob.entries;
         let total: u64 = entries.iter().map(|(e, _)| e.size).sum();
         println!(
             "[发送] {} 已确认，开始传输 {} 个条目",
@@ -1031,6 +1214,7 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
             image_buf: HashMap::new(),
             sinks: HashMap::new(),
             sink_peer: HashMap::new(),
+            offer_at: HashMap::new(),
             outbox: HashMap::new(),
             attempted: HashMap::new(),
             ui: ui.clone(),
@@ -1084,6 +1268,7 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
                     Event::PeerDown(id) => {
                         println!("[断开] {}", id);
                         state.drop_peer_state(&id);
+                        state.expire_outbox();
                         state.push_peers();
                         state.push_devices();
                     }
@@ -1144,6 +1329,19 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
                         net::dial(&spec, net_ctx.clone());
                     }
 
+                    // 面板上点了「取消发送」：撤回清单，对方那边的确认框会跟着关掉
+                    for id in state.ui.take_cancel_requests() {
+                        if state.outbox.remove(&id).is_some() {
+                            state.broadcast(&Msg::FileCancel { id: id.clone() });
+                            state.ui.offer_settled(&id);
+                            state.ui.history_note(&id, "已取消发送");
+                            state.ui.toast("info", "已取消发送");
+                            println!("[发送] 用户取消了这条文件清单");
+                        }
+                    }
+                    state.expire_outbox();
+                    state.expire_offers();
+
                     let p = state.ui.paused();
                     if state.paused && !p {
                         // 恢复同步时把当前剪贴板当作基线，否则会立刻把暂停期间的旧内容推出去
@@ -1200,5 +1398,36 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
 pub fn block_forever() {
     loop {
         thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompter_keeps_cancel_distinct_from_reject() {
+        let p = Prompter::default();
+        let rx = p.register("files-1");
+        assert!(p.answer_with("files-1", Answer::Cancelled));
+        assert_eq!(rx.recv().unwrap(), Answer::Cancelled);
+        // 同一个 key 只能回答一次，否则「撤回」和用户随后的点击会打架
+        assert!(!p.answer_with("files-1", Answer::Accept));
+    }
+
+    #[test]
+    fn prompter_bool_answer_maps_to_accept_or_reject() {
+        let p = Prompter::default();
+        let rx = p.register("pair-1");
+        assert!(p.answer("pair-1", true));
+        assert_eq!(rx.recv().unwrap(), Answer::Accept);
+    }
+
+    #[test]
+    fn prompter_forget_drops_waiter() {
+        let p = Prompter::default();
+        let _rx = p.register("files-2");
+        p.forget("files-2");
+        assert!(!p.answer_with("files-2", Answer::Timeout));
     }
 }

@@ -3,8 +3,8 @@
 //! 关键约束：Tauri 的事件循环必须在主线程，所以引擎整个跑在独立线程里，
 //! 两者只通过 `Ui` trait（引擎 → 界面）和命令（界面 → 引擎）通信。
 
-use crate::engine::{self, Config, Prompter};
-use crate::ui::{CacheInfo, HistoryItem, OfferInfo, PeerInfo, Progress, StateInfo, Ui};
+use crate::engine::{self, Answer, Config, Prompter};
+use crate::ui::{CacheInfo, HistoryItem, OfferInfo, Outgoing, PeerInfo, Progress, StateInfo, Ui};
 
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,6 +41,8 @@ pub struct AppUi {
     snapshot: Mutex<Option<StateInfo>>,
     /// 用户填的地址，等引擎下一轮 tick 取走
     connect: Mutex<Vec<String>>,
+    /// 用户点了「取消发送」的清单 id，等引擎下一轮 tick 撤回
+    cancels: Mutex<Vec<String>>,
     /// 待输入的配对码：prompt key → 期望值。校验在 Rust 侧做，前端拿不到。
     expect: Mutex<std::collections::HashMap<String, String>>,
     /// 最后一条需要用户回答的提示。前端加载完成前发出的事件会丢，
@@ -74,6 +76,7 @@ impl AppUi {
             cache: Mutex::new(None),
             snapshot: Mutex::new(None),
             connect: Mutex::new(Vec::new()),
+            cancels: Mutex::new(Vec::new()),
             expect: Mutex::new(std::collections::HashMap::new()),
             pending: Mutex::new(None),
             tries: Mutex::new(std::collections::HashMap::new()),
@@ -130,6 +133,13 @@ impl Ui for AppUi {
         self.fire("history", h);
     }
 
+    fn history_note(&self, id: &str, note: &str) {
+        self.fire(
+            "history-note",
+            serde_json::json!({ "id": id, "note": note }),
+        );
+    }
+
     fn offer(&self, o: OfferInfo) {
         self.fire("offer", o);
         show_window(&self.app);
@@ -137,6 +147,18 @@ impl Ui for AppUi {
 
     fn offer_done(&self, id: &str) {
         self.fire("offer-done", id.to_string());
+    }
+
+    fn offer_sent(&self, o: Outgoing) {
+        self.fire("offer-sent", o);
+    }
+
+    fn offer_settled(&self, id: &str) {
+        self.fire("offer-settled", id.to_string());
+    }
+
+    fn take_cancel_requests(&self) -> Vec<String> {
+        std::mem::take(&mut *self.cancels.lock().unwrap())
     }
 
     fn progress(&self, p: Progress) {
@@ -172,7 +194,10 @@ impl Ui for AppUi {
             },
         );
         show_window(&self.app);
-        let ok = rx.recv_timeout(Duration::from_secs(120)).unwrap_or(false);
+        let ok = rx
+            .recv_timeout(Duration::from_secs(120))
+            .unwrap_or(Answer::Reject)
+            == Answer::Accept;
         self.expect.lock().unwrap().remove(&key);
         self.tries.lock().unwrap().remove(&key);
         self.prompter.forget(&key);
@@ -194,7 +219,10 @@ impl Ui for AppUi {
             },
         );
         show_window(&self.app);
-        let ok = rx.recv_timeout(Duration::from_secs(90)).unwrap_or(false);
+        let ok = rx
+            .recv_timeout(Duration::from_secs(90))
+            .unwrap_or(Answer::Reject)
+            == Answer::Accept;
         self.prompter.forget(&key);
         self.fire("pair-done", key);
         ok
@@ -257,6 +285,17 @@ fn connect(ui: State<'_, Arc<AppUi>>, addr: String) -> bool {
         return false;
     }
     ui.connect.lock().unwrap().push(addr);
+    true
+}
+
+/// 面板上点了「取消发送」。引擎下一轮 tick 撤回清单，并让对端关掉确认框。
+#[tauri::command]
+fn cancel_offer(ui: State<'_, Arc<AppUi>>, id: String) -> bool {
+    let id = id.trim().to_string();
+    if id.is_empty() {
+        return false;
+    }
+    ui.cancels.lock().unwrap().push(id);
     true
 }
 
@@ -393,6 +432,7 @@ pub fn run() -> anyhow::Result<()> {
             set_paused,
             set_auto_accept,
             set_auto_reconnect,
+            cancel_offer,
             open_inbox,
             get_cache,
             get_devices,

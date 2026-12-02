@@ -46,6 +46,12 @@ pub enum Msg {
     FileReject {
         id: String,
     },
+    /// 发起方撤回了这条提议（后来又复制了别的内容）。
+    /// 和 FileReject 分开：拒绝是「用户不要」，撤回是「这份已经不新鲜了」，
+    /// 两者的提示语不能混。
+    FileCancel {
+        id: String,
+    },
     FileBegin {
         id: String,
         index: usize,

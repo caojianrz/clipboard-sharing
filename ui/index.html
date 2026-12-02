@@ -474,6 +474,16 @@
         color: var(--sub);
         font-variant-numeric: tabular-nums;
       }
+      /* 发送端的「等待对方确认」行：没有进度条，只有状态和一个取消 */
+      .tf-wait .tf-head {
+        margin-bottom: 0;
+        align-items: center;
+        gap: 8px;
+      }
+      .tf-wait .btn {
+        padding: 3px 9px;
+        font-size: 11px;
+      }
       .bar {
         height: 4px;
         border-radius: 99px;
@@ -782,6 +792,10 @@
         devices: [],
         history: [],
         transfers: new Map(),
+        // 已发出、等对方点确认的清单：id → {id, count, total}
+        pending: new Map(),
+        // 收到但还没弹出来的确认框（多台设备同时发来时会排队）
+        offers: [],
         paused: false,
         cache: null,
       };
@@ -888,14 +902,28 @@
 
       function renderTransfers() {
         const box = el("transfers");
-        const list = [...state.transfers.values()];
-        if (!list.length) {
+        const active = [...state.transfers.values()];
+        const waiting = [...state.pending.values()];
+        if (!active.length && !waiting.length) {
           box.innerHTML = "";
           return;
         }
+        const rows = waiting
+          .map(
+            (w) => `<div class="tf tf-wait">
+              <div class="tf-head">
+                <span>${w.count} 个文件 · ${size(w.total)}</span>
+                <button class="btn ghost" data-cancel="${ESC(w.id)}">取消</button>
+              </div>
+            </div>`
+          )
+          .join("");
         box.innerHTML =
-          `<section class="card"><div class="card-head"><span>传输中</span></div>` +
-          list
+          `<section class="card"><div class="card-head"><span>${
+            active.length ? "传输中" : "等待对方确认"
+          }</span></div>` +
+          rows +
+          active
             .map((t) => {
               const pct = t.total ? Math.min(100, Math.round((t.done / t.total) * 100)) : 0;
               const label = t.dir === "in" ? "接收" : "发送";
@@ -907,6 +935,14 @@
             })
             .join("") +
           `</section>`;
+        box.querySelectorAll("[data-cancel]").forEach((b) => {
+          b.onclick = async () => {
+            const id = b.getAttribute("data-cancel");
+            state.pending.delete(id);
+            renderTransfers();
+            await invoke("cancel_offer", { id });
+          };
+        });
       }
 
       function renderHistory() {
@@ -989,11 +1025,29 @@
         el("offerAccept").focus();
       }
 
+      // 收到提议：同一时间只显示一个，其余排队。
+      // 发起方再复制内容时会先发撤回，被顶掉的那条会自己从队列里消失。
+      function enqueueOffer(o) {
+        if (state.offerKey === o.id || state.offers.some((x) => x.id === o.id)) return;
+        state.offers.push(o);
+        renderNextOffer();
+      }
+
+      function renderNextOffer() {
+        if (state.offerKey) return;
+        // 配对码框优先：连接还没走完，不该被文件确认框顶掉
+        if (state.pairKey || state.codeKey) return;
+        if (!state.offers.length) return;
+        showOffer(state.offers[0]);
+      }
+
       async function answerOffer(ok) {
         const key = state.offerKey;
         if (!key) return;
+        state.offers = state.offers.filter((o) => o.id !== key);
         closeModal();
         await invoke("answer", { key, ok });
+        renderNextOffer();
       }
 
       // 被连入：显示配对码，让对面的使用者念给发起方
@@ -1022,6 +1076,7 @@
         if (!key) return;
         closeModal();
         await invoke("answer", { key, ok });
+        renderNextOffer();
       }
 
       // 主动连入：只给输入框，不给码——码得从对方屏幕上抄
@@ -1071,8 +1126,10 @@
           return;
         }
         const ok = await invoke("submit_code", { key, code });
-        if (ok) closeModal();
-        else codeFail("不对。再核对一下对方屏幕上那 6 位");
+        if (ok) {
+          closeModal();
+          renderNextOffer();
+        } else codeFail("不对。再核对一下对方屏幕上那 6 位");
       }
 
       async function answerCode(ok) {
@@ -1080,6 +1137,7 @@
         if (!key) return;
         closeModal();
         await invoke("answer", { key, ok });
+        renderNextOffer();
       }
 
       document.addEventListener("keydown", (e) => {
@@ -1185,6 +1243,14 @@
           if (state.history.length > 120) state.history.length = 120;
           renderHistory();
         });
+        // 文件清单是发出去之后才有结论的：被替换、被拒绝、超时都回来补一句
+        listen("history-note", (e) => {
+          const { id, note } = e.payload;
+          const h = state.history.find((x) => x.id === id);
+          if (!h || h.meta.includes(note)) return;
+          h.meta = `${h.meta} · ${note}`;
+          renderHistory();
+        });
         listen("progress", (e) => {
           const p = e.payload;
           if (p.done >= p.total) {
@@ -1205,13 +1271,30 @@
             renderTransfers();
           }
         });
-        listen("offer", (e) => showOffer(e.payload));
-        listen("offer-done", () => {
-          if (state.offerKey) closeModal();
+        listen("offer", (e) => enqueueOffer(e.payload));
+        listen("offer-done", (e) => {
+          // 按 id 关：超时或撤回的是哪一条，就只能关哪一条
+          const id = e.payload;
+          state.offers = state.offers.filter((o) => o.id !== id);
+          if (state.offerKey === id) {
+            closeModal();
+            renderNextOffer();
+          }
+        });
+        listen("offer-sent", (e) => {
+          state.pending.set(e.payload.id, e.payload);
+          renderTransfers();
+        });
+        listen("offer-settled", (e) => {
+          state.pending.delete(e.payload);
+          renderTransfers();
         });
         listen("pair-request", (e) => showPair(e.payload));
         listen("pair-code", (e) => showCode(e.payload));
-        listen("pair-done", () => closeModal());
+        listen("pair-done", () => {
+          closeModal();
+          renderNextOffer();
+        });
         listen("paused", (e) => {
           state.paused = !!e.payload;
           syncPauseUi();
