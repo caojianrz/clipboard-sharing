@@ -82,6 +82,8 @@ cargo build --release
    就是那个端口），已经没有任何 UDP 广播了。
 2. 路径超过 260 字符需要 `LongPathsEnabled`，否则落盘报错（当前未做 `\\?\` 处理）。
 3. 高 DPI 缩放下托盘图标要检查不糊：`.ico` 里带了 16/24/32/48/64/128/256 七档。
+   托盘用的是彩色小牌子（`icons/tray-color.png`）——Linux / Windows 没有 macOS 那套
+   template 反色，黑色剪影在深色任务栏上会看不见，所以这两个平台统一走彩色。
 4. 数据目录：Windows 没有 `HOME`，按 `%USERPROFILE%\.clipshare` 解析（早先读不到
    `HOME` 会退回当前目录，双击启动就变成 exe 旁边一份数据，换目录启动等于换台机器）。
 

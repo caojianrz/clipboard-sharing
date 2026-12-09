@@ -563,7 +563,14 @@ fn build_tray(app: &AppHandle, ui: Arc<AppUi>) -> tauri::Result<()> {
     let sep = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&show, &pause, &inbox, &clean, &sep, &quit])?;
 
+    // 托盘图标分两份：
+    //   macOS 用纯黑 + alpha 的模板图，系统按菜单栏深浅色自动反色；
+    //   Windows / Linux 没有这套机制（Tauri 在非 macOS 上把 icon_templated 当 icon 处理），
+    //   黑色剪影画在 Ubuntu 默认的深色顶栏上等于隐形，所以换一块自带蓝底的小牌子。
+    #[cfg(target_os = "macos")]
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+    #[cfg(not(target_os = "macos"))]
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-color.png"))?;
 
     let pause_for_menu = pause.clone();
     TrayIconBuilder::with_id("main")

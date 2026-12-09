@@ -12,3 +12,7 @@
 
 # 助手的本地工作记录（含本机路径），不入库
 /.workbuddy/
+
+# 图标脚本的中间产物
+__pycache__/
+/icons/AppIcon.iconset/

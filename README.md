@@ -120,3 +120,22 @@ src/app.rs        Tauri 托盘与窗口（gui 特性）
 ```
 
 引擎不认识 Tauri，只通过 `Ui` trait 往外发事件，所以同一套逻辑既能跑托盘界面，也能跑 `--headless`。
+
+## 图标
+
+图标不是代码画的，而是从一张母版图裁切生成：
+
+```bash
+python3 tools/gen_icons.py     # 重新生成 png / icns / ico 和两张托盘图
+```
+
+母版在 `icons/source/app-icon.png`（1254²，RGB，无 alpha）。它主体顶到了画布 94%，
+而 macOS 官方网格是 1024 画布 + 824 主体，所以脚本把主体裁出来重排到 80.5%
+（和 Finder、备忘录实测一致），同时把白底换成透明、补一层淡投影。
+
+托盘图分两份，不能合并：
+
+| 文件 | 谁用 | 为什么 |
+|---|---|---|
+| `icons/tray.png` | macOS | 纯黑 + alpha 的模板图，系统按菜单栏深浅色自动反色 |
+| `icons/tray-color.png` | Windows / Linux | 自带蓝底的小牌子。Linux 没有 template 反色，黑色剪影画在 Ubuntu 默认的深色顶栏上等于隐形 |
