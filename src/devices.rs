@@ -53,9 +53,13 @@ impl DeviceStore {
         if let Some(d) = self
             .devices
             .iter_mut()
-            .find(|d| (!id.is_empty() && d.id == id) || d.addr == addr)
+            .find(|d| (!id.is_empty() && d.id == id) || (!addr.is_empty() && d.addr == addr))
         {
-            d.addr = addr.to_string();
+            // 对方拨入时拿不到它的监听地址，传进来的是空串：保留已知地址，
+            // 别用临时端口把它覆盖成一条注定连不上的记录。
+            if !addr.is_empty() {
+                d.addr = addr.to_string();
+            }
             d.name = name.to_string();
             if !id.is_empty() {
                 d.id = id.to_string();
@@ -118,5 +122,24 @@ mod tests {
         s.upsert("10.0.0.4:48621", "已撤销信任", "dev-c", "cc");
         let targets = s.reconnect_targets(|p| p == "aa");
         assert_eq!(targets, vec!["10.0.0.2:48621".to_string()]);
+    }
+
+    #[test]
+    fn empty_addr_does_not_clobber_known_address() {
+        // 对方拨入时用的是临时源端口，传空串：已知地址不能被覆盖
+        let mut s = DeviceStore::default();
+        s.upsert("10.0.0.2:48621", "笔记本", "dev-a", "aa");
+        s.upsert("", "笔记本", "dev-a", "aa");
+        assert_eq!(s.devices[0].addr, "10.0.0.2:48621");
+        assert_eq!(s.reconnect_targets(|p| p == "aa").len(), 1);
+    }
+
+    #[test]
+    fn empty_addr_new_device_is_not_a_reconnect_target() {
+        let mut s = DeviceStore::default();
+        s.upsert("", "拨入设备", "dev-x", "xx");
+        assert_eq!(s.devices.len(), 1);
+        assert_eq!(s.devices[0].addr, "");
+        assert!(s.reconnect_targets(|p| p == "xx").is_empty());
     }
 }

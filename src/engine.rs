@@ -208,7 +208,9 @@ struct Outbox {
 
 struct State {
     cfg: Config,
-    ctx: ClipboardContext,
+    /// 剪贴板上下文。Wayland/X11 初始化失败时为 None：网络与文件接收仍要能跑，
+    /// 不能因为剪贴板不可用就把整个事件循环拖死（那样连接也会被连带掐断）。
+    ctx: Option<ClipboardContext>,
     peers: Arc<Peers>,
     /// 用户手动添加过的设备地址（列表展示用；信任关系在 TrustStore 里）
     devices: Arc<Mutex<crate::devices::DeviceStore>>,
@@ -260,8 +262,18 @@ impl State {
 
     /// 启动时把当前剪贴板记为「已知状态」，避免一开就同步一遍旧内容。
     fn prime(&mut self) {
-        if let Some(content) = crate::platform::read_current(&self.ctx) {
-            self.last_hash = Some(fingerprint(&content));
+        if let Some(ctx) = self.ctx.as_ref() {
+            if let Some(content) = crate::platform::read_current(ctx) {
+                self.last_hash = Some(fingerprint(&content));
+            }
+        }
+    }
+
+    /// 把内容写进本机剪贴板；剪贴板不可用时返回错误，由调用方决定提示。
+    fn write_clipboard(&self, content: &ClipContent) -> Result<()> {
+        match self.ctx.as_ref() {
+            Some(ctx) => crate::platform::write_content(ctx, content),
+            None => Err(anyhow::anyhow!("剪贴板不可用")),
         }
     }
 
@@ -339,8 +351,9 @@ impl State {
     /// 剪贴板变更事件可能比内容就绪更早到：很多应用会先 clear 再写入，
     /// 正好卡在这中间读就会拿到空。短重试几次，避免丢事件。
     fn read_with_retry(&self) -> Option<ClipContent> {
+        let ctx = self.ctx.as_ref()?;
         for i in 0..4 {
-            if let Some(c) = crate::platform::read_current(&self.ctx) {
+            if let Some(c) = crate::platform::read_current(ctx) {
                 return Some(c);
             }
             if i < 3 {
@@ -563,9 +576,11 @@ impl State {
         if self.paused || self.cfg.no_send {
             return;
         }
-        if let Ok(text) = self.ctx.get_text() {
-            if !text.is_empty() && !crate::platform::looks_like_paths(&text) {
-                self.send_text(text);
+        if let Some(ctx) = self.ctx.as_ref() {
+            if let Ok(text) = ctx.get_text() {
+                if !text.is_empty() && !crate::platform::looks_like_paths(&text) {
+                    self.send_text(text);
+                }
             }
         }
     }
@@ -579,10 +594,7 @@ impl State {
                     return;
                 }
                 self.last_hash = Some(hash);
-                match crate::platform::write_content(
-                    &self.ctx,
-                    &ClipContent::Text { text: text.clone() },
-                ) {
+                match self.write_clipboard(&ClipContent::Text { text: text.clone() }) {
                     Ok(_) => println!("[收到] 来自 {} 的文本，已放入剪贴板", peer.name),
                     Err(e) => eprintln!("[收到] 写剪贴板失败: {e}"),
                 }
@@ -684,7 +696,7 @@ impl State {
                     height: buf.height,
                 };
                 self.last_hash = Some(buf.hash.clone());
-                match crate::platform::write_content(&self.ctx, &content) {
+                match self.write_clipboard(&content) {
                     Ok(_) => println!(
                         "[收到] 来自 {} 的图片 {}x{}，已放入剪贴板",
                         peer.name, buf.width, buf.height
@@ -1010,7 +1022,7 @@ impl State {
         let n = roots.len();
         let count = sink.entries.iter().filter(|e| !e.dir).count();
         let total = sink.total;
-        match crate::platform::write_content(&self.ctx, &ClipContent::Files { paths: roots }) {
+        match self.write_clipboard(&ClipContent::Files { paths: roots }) {
             Ok(_) => {
                 // 先记哈希再交给主循环，自己写进去的这次变更会被识别为回显
                 self.last_hash = Some(hash);
@@ -1184,8 +1196,26 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
         }
     }
 
+    // 先建剪贴板上下文。Wayland/X11 拿不到时降级为「无剪贴板」，但网络、
+    // 文件接收、界面都要继续工作——绝不能让剪贴板问题把整个引擎线程带走。
+    let ctx = match crate::platform::new_ctx() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("[剪贴板] 初始化失败，进入无剪贴板模式：{e}");
+            ui.toast("err", &format!("剪贴板不可用，暂时无法同步：{e}"));
+            None
+        }
+    };
+
     let (clip_tx, clip_rx) = mpsc::channel::<()>();
-    crate::platform::spawn_watcher(clip_tx)?;
+    // 没有剪贴板上下文时不要起监听器：clipboard-rs 的 X11 watcher 会在没有
+    // DISPLAY 的后台线程里 panic。ctx 为 None 时 clip_tx 随之丢弃，bridge 立刻结束。
+    if ctx.is_some() {
+        if let Err(e) = crate::platform::spawn_watcher(clip_tx) {
+            eprintln!("[剪贴板] 监听启动失败，降级为轮询：{e}");
+            ui.toast("err", &format!("剪贴板监听不可用：{e}"));
+        }
+    }
     let bridge = tx.clone();
     thread::spawn(move || {
         for _ in clip_rx {
@@ -1196,13 +1226,6 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
     });
 
     thread::spawn(move || {
-        let ctx = match crate::platform::new_ctx() {
-            Ok(c) => c,
-            Err(e) => {
-                ui.toast("err", &format!("剪贴板不可用：{e}"));
-                return;
-            }
-        };
         let mut state = State {
             cfg,
             ctx,
@@ -1371,7 +1394,11 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
                         let inbox = state.inbox_root.clone();
                         let policy = state.cache.clone();
                         let protected: HashSet<String> = state.sinks.keys().cloned().collect();
-                        let clip_paths = crate::platform::read_files(&state.ctx);
+                        let clip_paths = state
+                            .ctx
+                            .as_ref()
+                            .map(|c| crate::platform::read_files(c))
+                            .unwrap_or_default();
                         let tx2 = state_tx.clone();
                         thread::spawn(move || {
                             let r = cache::sweep(

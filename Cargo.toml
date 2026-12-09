@@ -12,7 +12,8 @@ gui = ["dep:tauri"]
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"], optional = true }
-clipboard-rs = { version = "0.3", features = ["image"] }
+# wayland：Ubuntu 等 Wayland 桌面下走原生剪贴板后端（X11 后端在纯 Wayland 下不可用）
+clipboard-rs = { version = "0.3", features = ["image", "wayland"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

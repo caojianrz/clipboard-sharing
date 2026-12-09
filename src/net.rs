@@ -263,12 +263,13 @@ fn verify(
     id: &str,
     sas: &str,
     addr: &str,
+    record_addr: &str,
     initiator: bool,
 ) -> bool {
     let hex = crypto::hex_encode(public);
 
     if ctx.trust.lock().unwrap().is_trusted(&hex) {
-        remember(ctx, addr, name, id, &hex);
+        remember(ctx, record_addr, name, id, &hex);
         return true;
     }
 
@@ -278,7 +279,7 @@ fn verify(
             t.insert(&hex, name, sas);
             t.save(&ctx.home);
         }
-        remember(ctx, addr, name, id, &hex);
+        remember(ctx, record_addr, name, id, &hex);
         println!("[配对] 自动接受（开发模式） 配对码 {}", sas);
         ctx.ui
             .toast("warn", &format!("已自动信任「{}」（开发模式）", name));
@@ -302,7 +303,7 @@ fn verify(
         t.insert(&hex, name, sas);
         t.save(&ctx.home);
     }
-    remember(ctx, addr, name, id, &hex);
+    remember(ctx, record_addr, name, id, &hex);
     println!("[配对] 已信任「{}」 配对码 {}", name, sas);
     ctx.ui.toast("ok", &format!("已信任「{}」", name));
     true
@@ -351,6 +352,11 @@ fn start_session(stream: TcpStream, ctx: NetCtx, initiator: bool) {
         }
     };
 
+    // 只有自己拨出去的地址才值得记下来给「自动重连」用。
+    // 对方拨进来时 stream.peer_addr() 拿到的是它的临时源端口，拿它去重连必然失败；
+    // 传空串让 devices 保留已知地址（没有就留空，不会被当成重连目标）。
+    let record_addr = if initiator { remote.as_str() } else { "" };
+
     if !verify(
         &ctx,
         &remote_public,
@@ -358,6 +364,7 @@ fn start_session(stream: TcpStream, ctx: NetCtx, initiator: bool) {
         &peer_id,
         &sas,
         &remote,
+        record_addr,
         initiator,
     ) {
         channel.close();

@@ -22,7 +22,39 @@ impl ClipboardHandler for Handler {
     }
 }
 
+/// Linux/Wayland 兜底：从 SSH/tty 启动时进程环境里没有 `WAYLAND_DISPLAY`，
+/// 但同一用户仍能访问本地合成器的 socket（`$XDG_RUNTIME_DIR/wayland-0`）。
+/// clipboard-rs 只认这个环境变量、不认 socket 本身，不补上的话它会退回 X11，
+/// 而 SSH 会话又没有 `DISPLAY`/`XAUTHORITY`，剪贴板就整个用不了。
+///
+/// 仅在 `DISPLAY` 和 `WAYLAND_DISPLAY` 都没有时才补，避免把真正的 X11 会话
+/// 强行切到别的 Wayland 合成器上。
+fn prepare_wayland_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var_os("WAYLAND_DISPLAY").is_some()
+                || std::env::var_os("DISPLAY").is_some()
+            {
+                return;
+            }
+            let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+                return;
+            };
+            let dir = std::path::Path::new(&runtime);
+            for name in ["wayland-0", "wayland-1", "wayland-2"] {
+                if dir.join(name).exists() {
+                    std::env::set_var("WAYLAND_DISPLAY", name);
+                    return;
+                }
+            }
+        }
+    });
+}
+
 pub fn spawn_watcher(tx: Sender<()>) -> Result<()> {
+    prepare_wayland_env();
     let mut watcher = ClipboardWatcherContext::new().map_err(|e| anyhow!("{:?}", e))?;
     watcher.add_handler(Handler { tx });
     thread::spawn(move || {
@@ -33,6 +65,7 @@ pub fn spawn_watcher(tx: Sender<()>) -> Result<()> {
 }
 
 pub fn new_ctx() -> Result<ClipboardContext> {
+    prepare_wayland_env();
     ClipboardContext::new().map_err(|e| anyhow!("{:?}", e))
 }
 
