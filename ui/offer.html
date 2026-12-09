@@ -249,6 +249,9 @@
       // 刚点完「接收/拒绝」时窗口还会留 0.45 秒（Rust 侧延迟收起），
       // 这段时间显示结论，而不是一片空白
       let settledNote = "";
+      // 当前画的是哪一条。窗口获得焦点也会 refresh，重复 paint 时不能把倒计时
+      // 重新从满值开始（引擎那边的截止时间是按到达算的，越显示越短才准）
+      let shownId = null;
 
       function stopTimer() {
         if (timer) {
@@ -309,6 +312,7 @@
         const o = offers[0];
         if (!o) {
           stopTimer();
+          shownId = null;
           document.body.classList.toggle("settled", !!settledNote);
           el("title").textContent = settledNote;
           el("sub").textContent = "";
@@ -321,6 +325,8 @@
         }
         document.body.classList.remove("settled");
         settledNote = "";
+        const changed = shownId !== o.id;
+        shownId = o.id;
         el("title").textContent = `${o.peer} 想发送 ${o.count} 个文件`;
         el("sub").textContent = `共 ${size(o.total)} · 接收完成前不会占用你现在的剪贴板`;
         el("list").innerHTML = rows(o);
@@ -332,8 +338,11 @@
             : "Enter 接收 · Esc 拒绝 · 关闭窗口 = 拒收";
         el("accept").disabled = false;
         el("reject").disabled = false;
-        startCountdown(o);
-        fitWindow();
+        // 同一条重复渲染就不要再动倒计时和窗口大小了
+        if (changed) {
+          startCountdown(o);
+          fitWindow();
+        }
       }
 
       // 窗口高度按内容来：只发一个文件时窗口就该小一点，像个对话框。
