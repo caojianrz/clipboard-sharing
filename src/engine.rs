@@ -1474,6 +1474,25 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
                         net::dial(&spec, net_ctx.clone());
                     }
 
+                    // 面板上点了「断开」：shutdown 那条 TCP。会话线程的 recv 立刻
+                    // 返回错误 → 自己从 peers 摘掉并发 PeerDown，界面随之变回「未连接」。
+                    // 这里不直接 remove，否则那一步会和 PeerDown 里的清理撞在一起。
+                    for id in state.ui.take_disconnect_requests() {
+                        let hit = state
+                            .peers
+                            .all()
+                            .into_iter()
+                            .find(|p| p.id == id);
+                        match hit {
+                            Some(p) => {
+                                p.channel.close();
+                                println!("[断开] 用户主动断开了 {}", p.name);
+                                state.ui.toast("info", &format!("已断开 {}", p.name));
+                            }
+                            None => println!("[断开] {} 不在线，忽略", id),
+                        }
+                    }
+
                     // 面板上点了「取消发送」：撤回清单，对方那边的确认框会跟着关掉
                     for id in state.ui.take_cancel_requests() {
                         if state.outbox.remove(&id).is_some() {

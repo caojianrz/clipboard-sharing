@@ -139,6 +139,8 @@ pub trait Ui: Send + Sync + 'static {
     fn devices(&self, list: Vec<DeviceInfo>);
     /// 用户在面板里点了「连接」。取走即清空，引擎下一轮 tick 发起连接。
     fn take_connect_requests(&self) -> Vec<String>;
+    /// 用户在面板上点了「断开」。取走即清空，引擎下一轮 tick 关掉那条连接。
+    fn take_disconnect_requests(&self) -> Vec<String>;
     /// 用户在面板上改名 / 删除设备。取走即清空，引擎下一轮 tick 应用。
     fn take_device_ops(&self) -> Vec<DeviceOp>;
     /// 接收文件确认框的倒计时（秒），0 = 不自动拒收。
@@ -273,6 +275,11 @@ impl Ui for CliUi {
 
     fn take_connect_requests(&self) -> Vec<String> {
         // 终端模式没有面板可点，连接靠 CLIPSHARE_PEERS 或重启时带地址
+        Vec::new()
+    }
+
+    fn take_disconnect_requests(&self) -> Vec<String> {
+        // 终端模式用 Ctrl-C 退出，没有「断开某台」这个动作
         Vec::new()
     }
 

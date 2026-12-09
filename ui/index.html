@@ -657,6 +657,19 @@
         box-shadow: none;
         color: var(--sub);
       }
+      /* 断开连接：只在设备在线时出现，故意做得比「连接」轻——它不是主操作 */
+      .btn.disconnect {
+        background: transparent;
+        box-shadow: none;
+        border: 1px solid var(--line);
+        color: var(--sub);
+        padding: 4px 9px;
+      }
+      .btn.disconnect:hover {
+        color: var(--err);
+        border-color: var(--err);
+        filter: none;
+      }
       .spacer {
         flex: 1;
       }
@@ -993,7 +1006,8 @@
           .map((d) => {
             const sub = d.online ? "已连接 · 端到端加密" : d.addr || "未连接";
             const right = d.online
-              ? `<div class="live">在线</div>`
+              ? `<div class="live">在线</div>
+                 <button class="btn disconnect" data-disconnect="${ESC(d.id)}">断开</button>`
               : `<button class="btn" data-connect="${ESC(d.addr)}">连接</button>`;
             // 只对知道 id 的设备显示管理操作（id 是配对/连接后才有）
             const manage = d.id
@@ -1013,6 +1027,9 @@
           .join("");
         box.querySelectorAll("[data-connect]").forEach((b) => {
           b.onclick = () => doConnect(b.getAttribute("data-connect"));
+        });
+        box.querySelectorAll("[data-disconnect]").forEach((b) => {
+          b.onclick = () => doDisconnect(b.getAttribute("data-disconnect"));
         });
         box.querySelectorAll("[data-rename]").forEach((b) => {
           b.onclick = () => startRename(b.closest(".peer"), b.getAttribute("data-rename"));
@@ -1073,6 +1090,15 @@
         if (await invoke("connect", { addr: a })) {
           el("addrInput").value = "";
           toast(`正在连接 ${a}…`);
+        }
+      }
+
+      // 断开只是把请求交给引擎（它握着 TCP），界面等 PeerDown 事件自己变回「连接」
+      async function doDisconnect(id) {
+        if (!id) return;
+        const d = state.devices.find((x) => x.id === id);
+        if (await invoke("disconnect_device", { id })) {
+          toast(`正在断开 ${d ? d.name : "这台设备"}…`);
         }
       }
 

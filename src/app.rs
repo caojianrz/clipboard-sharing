@@ -45,6 +45,8 @@ pub struct AppUi {
     snapshot: Mutex<Option<StateInfo>>,
     /// 用户填的地址，等引擎下一轮 tick 取走
     connect: Mutex<Vec<String>>,
+    /// 用户点了「断开」的设备 id，等引擎下一轮 tick 关掉那条连接
+    disconnects: Mutex<Vec<String>>,
     /// 设备改名 / 删除请求，等引擎下一轮 tick 取走
     device_ops: Mutex<Vec<DeviceOp>>,
     /// 用户点了「取消发送」的清单 id，等引擎下一轮 tick 撤回
@@ -85,6 +87,7 @@ impl AppUi {
             cache: Mutex::new(None),
             snapshot: Mutex::new(None),
             connect: Mutex::new(Vec::new()),
+            disconnects: Mutex::new(Vec::new()),
             device_ops: Mutex::new(Vec::new()),
             cancels: Mutex::new(Vec::new()),
             expect: Mutex::new(std::collections::HashMap::new()),
@@ -251,6 +254,10 @@ impl Ui for AppUi {
         std::mem::take(&mut *self.connect.lock().unwrap())
     }
 
+    fn take_disconnect_requests(&self) -> Vec<String> {
+        std::mem::take(&mut *self.disconnects.lock().unwrap())
+    }
+
     fn take_device_ops(&self) -> Vec<DeviceOp> {
         std::mem::take(&mut *self.device_ops.lock().unwrap())
     }
@@ -307,6 +314,17 @@ fn connect(ui: State<'_, Arc<AppUi>>, addr: String) -> bool {
         return false;
     }
     ui.connect.lock().unwrap().push(addr);
+    true
+}
+
+/// 面板上点了「断开」。真正的 shutdown 在引擎线程做——只有它握着 Peer。
+#[tauri::command]
+fn disconnect_device(ui: State<'_, Arc<AppUi>>, id: String) -> bool {
+    let id = id.trim().to_string();
+    if id.is_empty() {
+        return false;
+    }
+    ui.disconnects.lock().unwrap().push(id);
     true
 }
 
@@ -512,6 +530,7 @@ pub fn run() -> anyhow::Result<()> {
         .invoke_handler(tauri::generate_handler![
             answer,
             connect,
+            disconnect_device,
             submit_code,
             get_state,
             set_paused,
