@@ -7,7 +7,7 @@ use crate::ui::Ui;
 
 use anyhow::{anyhow, bail, Result};
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -81,17 +81,135 @@ pub struct NetCtx {
 
 /// 本机在局域网里的地址，用来提示用户「让对方填这个」。
 ///
-/// 用 UDP `connect` 让内核挑出口网卡：不会真的发包，断网时也能拿到地址。
-/// 拿不到就退回回环地址——只在本机双实例联调时有用。
+/// 不能只靠「UDP connect 外网地址让内核挑出口网卡」：Clash/mihomo 这类代理的
+/// TUN 网卡会用 198.18.0.0/15（RFC 2544 基准网段）做 fake-ip，把所有外网流量
+/// 抓走，于是内核返回的是那个虚拟网卡的地址，局域网里的对方根本连不到。
+/// 所以改为：优先取主路由表默认路由所在网卡，再退回枚举+打分。
 pub fn local_endpoint(port: u16) -> String {
-    let ip = UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| {
-            s.connect("192.0.2.1:9")?;
-            s.local_addr()
-        })
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    let ip = pick_lan_ipv4()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
     format!("{ip}:{port}")
+}
+
+/// 从本机网卡里挑一个对局域网最可能有意义的 IPv4。
+fn pick_lan_ipv4() -> Option<Ipv4Addr> {
+    let ifaces = default_net::get_interfaces();
+
+    // 1. 主路由表里默认路由所在网卡的地址 —— 最贴合「对方从局域网能连到」。
+    //    default_net 在开了 Clash 策略路由的机器上会把它认成 TUN，不能直接用。
+    if let Some(name) = default_route_iface() {
+        if let Some(ip) = ifaces
+            .iter()
+            .find(|i| i.name == name)
+            .and_then(|i| i.ipv4.iter().map(|n| n.addr).find(|&ip| is_usable_ipv4(ip)))
+        {
+            return Some(ip);
+        }
+    }
+
+    // 2. 拿不到默认路由就按启发式打分兜底（Windows / 无 /proc 时走这里）。
+    let mut candidates = Vec::new();
+    for iface in &ifaces {
+        for net in &iface.ipv4 {
+            candidates.push((net.addr, iface.gateway.is_some(), iface.is_tun()));
+        }
+    }
+    pick_ipv4(candidates)
+}
+
+/// 主路由表默认路由所在网卡的名字。
+#[cfg(target_os = "linux")]
+fn default_route_iface() -> Option<String> {
+    // /proc/net/route 只反映 main 表，不会被 Clash 的 policy table 干扰。
+    let text = std::fs::read_to_string("/proc/net/route").ok()?;
+    parse_default_route_iface(&text)
+}
+
+/// 解析 /proc/net/route 文本，返回 metric 最小的默认路由网卡。
+#[cfg(target_os = "linux")]
+fn parse_default_route_iface(text: &str) -> Option<String> {
+    // 列：Iface Destination Gateway Flags RefCnt Use Metric ...
+    let mut best: Option<(u32, String)> = None;
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
+        // Destination 全 0 = 默认路由；Flags 的 0x1 是 RTF_UP。
+        if cols[1] != "00000000" || flags & 0x1 == 0 {
+            continue;
+        }
+        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+        if best.as_ref().map_or(true, |(m, _)| metric < *m) {
+            best = Some((metric, cols[0].to_string()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_route_iface() -> Option<String> {
+    default_net::get_default_interface().ok().map(|i| i.name)
+}
+
+/// 198.18.0.0/15：RFC 2544 保留的基准测试网段，Clash/mihomo 的 fake-ip 默认落在这。
+fn is_fake_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 198 && (o[1] == 18 || o[1] == 19)
+}
+
+/// 能让局域网里的对方真正连到的地址：排除回环、链路本地、组播、广播和 fake-ip。
+fn is_usable_ipv4(ip: Ipv4Addr) -> bool {
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_link_local()
+        || is_fake_ipv4(ip))
+}
+
+/// 候选地址打分：有网关 > 非 TUN > 私网地址 > 常见局域网段。
+fn score_ipv4(ip: Ipv4Addr, has_gateway: bool, is_tun: bool) -> i32 {
+    let mut score = 0;
+    if has_gateway {
+        score += 100;
+    }
+    if !is_tun {
+        score += 10;
+    }
+    if ip.is_private() {
+        score += 5;
+    }
+    // 真实局域网里 192.168/16 最常见；10/8 多见于公司网/OVS；172.16/12 常被 docker 占用。
+    let o = ip.octets();
+    if o[0] == 192 && o[1] == 168 {
+        score += 3;
+    } else if o[0] == 10 {
+        score += 2;
+    } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+        score += 1;
+    }
+    score
+}
+
+/// 在候选里挑分最高的一个；同分保留先出现的（网卡枚举顺序）。
+fn pick_ipv4<I>(candidates: I) -> Option<Ipv4Addr>
+where
+    I: IntoIterator<Item = (Ipv4Addr, bool, bool)>,
+{
+    let mut best: Option<(i32, Ipv4Addr)> = None;
+    for (ip, has_gateway, is_tun) in candidates {
+        if !is_usable_ipv4(ip) {
+            continue;
+        }
+        let score = score_ipv4(ip, has_gateway, is_tun);
+        if best.map_or(true, |(best_score, _)| score > best_score) {
+            best = Some((score, ip));
+        }
+    }
+    best.map(|(_, ip)| ip)
 }
 
 /// `host`、`host:port`、`1.2.3.4:6000` 都能吃。没写端口就用本机监听端口。
@@ -370,5 +488,68 @@ mod tests {
     fn rejects_ipv6_and_empty() {
         assert!(parse_endpoint("[::1]:48621", 48621).is_err());
         assert!(parse_endpoint("   ", 48621).is_err());
+    }
+
+    #[test]
+    fn fake_ip_range_is_excluded() {
+        assert!(is_fake_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_fake_ipv4(Ipv4Addr::new(198, 19, 3, 4)));
+        assert!(!is_fake_ipv4(Ipv4Addr::new(192, 168, 1, 2)));
+        assert!(!is_fake_ipv4(Ipv4Addr::new(198, 20, 0, 1)));
+    }
+
+    #[test]
+    fn unusable_addresses_are_filtered() {
+        assert!(!is_usable_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_usable_ipv4(Ipv4Addr::new(169, 254, 1, 1)));
+        assert!(!is_usable_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(!is_usable_ipv4(Ipv4Addr::UNSPECIFIED));
+        assert!(is_usable_ipv4(Ipv4Addr::new(192, 168, 123, 215)));
+        assert!(is_usable_ipv4(Ipv4Addr::new(10, 25, 65, 11)));
+    }
+
+    // 复现本机现场：Clash TUN(198.18)、tailscale、docker、br-int、br-ext。
+    // 拿不到默认路由时按网段打分兜底，也不能被 TUN 的 fake-ip 骗走。
+    #[test]
+    fn pick_skips_fake_ip_and_prefers_lan_subnet() {
+        let candidates = [
+            (Ipv4Addr::new(198, 18, 0, 1), false, true), // Meta TUN fake-ip
+            (Ipv4Addr::new(100, 94, 233, 37), false, true), // tailscale(CGNAT)
+            (Ipv4Addr::new(172, 17, 0, 1), false, false), // docker0
+            (Ipv4Addr::new(10, 25, 65, 11), false, false), // br-int
+            (Ipv4Addr::new(192, 168, 123, 215), true, false), // br-ext
+        ];
+        assert_eq!(
+            pick_ipv4(candidates),
+            Some(Ipv4Addr::new(192, 168, 123, 215))
+        );
+    }
+
+    #[test]
+    fn pick_returns_none_without_usable() {
+        let candidates = [(Ipv4Addr::new(198, 18, 0, 1), false, true)];
+        assert_eq!(pick_ipv4(candidates), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_main_table_default_route() {
+        let text = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+br-ext\t00000000\t017BA8C0\t0003\t0\t0\t20426\t00000000\t0\t0\t0
+br-int\t0000000A\t0141190A\t0003\t0\t0\t100\t000000FF\t0\t0\t0
+br-ext\t007BA8C0\t00000000\t0001\t0\t0\t426\t00FFFFFF\t0\t0\t0";
+        // 只有 Destination 全 0 且 RTF_UP 的才是默认路由；br-int 那条目的地址非 0。
+        assert_eq!(parse_default_route_iface(text).as_deref(), Some("br-ext"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn picks_lowest_metric_default_route() {
+        let text = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+wlan0\t00000000\t0102A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0";
+        assert_eq!(parse_default_route_iface(text).as_deref(), Some("eth0"));
     }
 }

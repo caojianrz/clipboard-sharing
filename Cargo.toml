@@ -20,6 +20,8 @@ sha2 = "0.10"
 snow = "0.9"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 rand = "0.8"
+# 枚举网卡，用来挑选正确的局域网地址（避开 Clash 等 TUN 的 198.18/15 fake-ip）
+default-net = "0.22"
 
 [build-dependencies]
 # 构建依赖没法按特性关掉，但它本身跨平台可编译，留着不影响无 GUI 构建
