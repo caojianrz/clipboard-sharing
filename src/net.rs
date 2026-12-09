@@ -73,8 +73,11 @@ pub struct NetCtx {
     pub my_id: String,
     pub my_name: String,
     pub auto_pair: bool,
-    /// 监听端口。用户只填 IP 时用它补全；对方改过端口就得写 host:port。
+    /// 实际监听端口。握手里报给对端，也让界面显示「让对方填这个」。
     pub port: u16,
+    /// 配置的端口（面板上那个）。用户只填 IP 时用它补全——注意不能用 `port`：
+    /// 配置端口被占用时 `port` 会变成随机端口，拿它补全只会连到一片没人听的地方。
+    pub default_port: u16,
     pub peers: Arc<Peers>,
     pub tx: Sender<Event>,
 }
@@ -468,7 +471,7 @@ pub fn dial_quiet(spec: &str, ctx: NetCtx) {
 fn dial_inner(spec: &str, ctx: NetCtx, quiet: bool) {
     let spec = spec.trim().to_string();
     thread::spawn(move || {
-        let addr = match parse_endpoint(&spec, ctx.port) {
+        let addr = match parse_endpoint(&spec, ctx.default_port) {
             Ok(a) => a,
             Err(e) => {
                 let _ = ctx.tx.send(Event::ConnectFailed {

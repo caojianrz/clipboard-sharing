@@ -71,6 +71,7 @@ impl AppUi {
         prompter: Arc<Prompter>,
         auto_accept: u64,
         offer_timeout_secs: u64,
+        port: u16,
         home: std::path::PathBuf,
         auto_reconnect: bool,
     ) -> Arc<Self> {
@@ -93,6 +94,7 @@ impl AppUi {
             settings: Mutex::new(crate::settings::Settings {
                 auto_reconnect,
                 offer_timeout_secs,
+                port,
             }),
             home,
         })
@@ -380,6 +382,33 @@ fn set_offer_timeout(ui: State<'_, Arc<AppUi>>, secs: u64) -> u64 {
     secs
 }
 
+/// 监听端口。写盘即可，真正绑定要等下次启动——监听套接字是启动时建的，
+/// 所以这里如实告诉前端「重启后生效」，别假装当场生效。
+#[tauri::command]
+fn set_port(ui: State<'_, Arc<AppUi>>, port: u16) -> Result<bool, String> {
+    if port < crate::settings::MIN_PORT {
+        return Err(format!(
+            "端口要 ≥ {}（更小的端口需要管理员权限）",
+            crate::settings::MIN_PORT
+        ));
+    }
+    let mut s = ui.settings.lock().unwrap();
+    if s.port == port {
+        return Ok(false);
+    }
+    s.port = port;
+    s.save(&ui.home);
+    Ok(true)
+}
+
+/// 重启整个应用。改完端口用它生效，比让用户自己去托盘里「退出」再双击快。
+///
+/// 返回类型写成 bool 只是给 tauri 的命令宏看：`restart()` 是 `!`，不会真的返回。
+#[tauri::command]
+fn restart_app(app: AppHandle) -> bool {
+    app.restart()
+}
+
 /// 给设备改本地别名（空串 = 恢复对方原名）。真正落地在引擎线程。
 #[tauri::command]
 fn rename_device(ui: State<'_, Arc<AppUi>>, id: String, alias: String) -> bool {
@@ -489,6 +518,8 @@ pub fn run() -> anyhow::Result<()> {
             set_auto_accept,
             set_auto_reconnect,
             set_offer_timeout,
+            set_port,
+            restart_app,
             rename_device,
             delete_device,
             cancel_offer,
@@ -506,6 +537,7 @@ pub fn run() -> anyhow::Result<()> {
                 prompter.clone(),
                 cfg.auto_accept,
                 cfg.offer_timeout_secs,
+                cfg.port,
                 cfg.home.clone(),
                 cfg.auto_reconnect,
             );

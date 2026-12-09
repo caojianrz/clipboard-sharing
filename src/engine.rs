@@ -48,7 +48,10 @@ pub struct Config {
     pub home: PathBuf,
     pub name: String,
     pub device_id: String,
-    /// 监听端口。对方只填 IP 时用它去连，所以必须固定。
+    /// 配置的监听端口（面板上可改）。对方只填 IP 时也按它算，所以要固定。
+    ///
+    /// 真被别的程序占用时本机可能临时退到随机端口，实际端口另算——
+    /// 见 `NetCtx.port` / `StateInfo.port`。
     pub port: u16,
     /// 启动时主动连接的地址（脚本 / 联调用；界面上是用户自己点）
     pub peers: Vec<String>,
@@ -86,10 +89,10 @@ impl Config {
         let device_id = load_or_create_id(&home);
         let name = std::env::var("CLIPSHARE_NAME")
             .unwrap_or_else(|_| format!("device-{}", &device_id[..device_id.len().min(8)]));
-        let port = std::env::var("CLIPSHARE_PORT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(48621);
+        // 端口：环境变量 > 面板上的设置 > 默认 48621。Settings::load 自己会看 CLIPSHARE_PORT，
+        // 这里统一走它，避免两处各解析一遍。
+        let settings = crate::settings::Settings::load(&home);
+        let port = settings.port_or_default();
         let peers = std::env::var("CLIPSHARE_PEERS")
             .map(|s| {
                 s.split(',')
@@ -109,7 +112,6 @@ impl Config {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         // 面板上的开关存在 settings.json；环境变量能覆盖，方便脚本里开
-        let settings = crate::settings::Settings::load(&home);
         let auto_reconnect = settings.auto_reconnect;
         let offer_timeout_secs = settings.offer_timeout_secs;
         Self {
@@ -1195,6 +1197,24 @@ pub fn fingerprint(content: &ClipContent) -> String {
     }
 }
 
+/// 绑定监听端口，占用时先等一会儿再试。
+///
+/// 「刚退出又立刻双击启动」是最常见的占用来源：上一个进程还在收尾，端口没放开。
+/// 这里等 2 秒左右（8 次 × 250ms）基本都能等到，比直接甩个随机端口好。
+fn bind_listener(port: u16) -> std::io::Result<TcpListener> {
+    let mut last = None;
+    for _ in 0..8 {
+        match TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => return Ok(l),
+            Err(e) => {
+                last = Some(e);
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    Err(last.expect("循环至少跑一次"))
+}
+
 /// 启动引擎：网络监听、发现、剪贴板监听、主循环。
 /// 只有这里需要 `&mut`，之后全在独立线程里跑，GUI 主线程不受影响。
 pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()> {
@@ -1212,19 +1232,22 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
     let public = crate::crypto::hex_encode(&identity.public);
     let trusted = trust.lock().unwrap().peers.len();
 
-    // 固定端口：对方只填 IP 时要用它补全。被占用（比如上一次没退干净）时
-    // 退回随机端口——此时只有「别人填 ip:port」能连进来，界面上会把实际端口显示出来。
-    let listener = match TcpListener::bind(("0.0.0.0", cfg.port)) {
+    // 固定端口：对方只填 IP 时要用它补全。被占用时先重试几秒——最常见的情况
+    // 是「刚退出又双击启动」，上一个进程还没把端口放开；真占了就退回随机端口，
+    // 并在面板上把实际端口和该改哪儿都写清楚。
+    let listener = match bind_listener(cfg.port) {
         Ok(l) => l,
         Err(e) => {
+            let fallback = TcpListener::bind("0.0.0.0:0")?;
+            let actual = fallback.local_addr()?.port();
             ui.toast(
                 "warn",
                 &format!(
-                    "端口 {} 用不了（{e}），改用随机端口，需要对方填 地址:端口",
+                    "端口 {} 被占用（{e}），暂时用 {actual}；到「监听端口」里换一个再重启",
                     cfg.port
                 ),
             );
-            TcpListener::bind("0.0.0.0:0")?
+            fallback
         }
     };
     let tcp_port = listener.local_addr()?.port();
@@ -1239,6 +1262,7 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
         my_name: cfg.name.clone(),
         auto_pair: cfg.auto_pair,
         port: tcp_port,
+        default_port: cfg.port,
         peers: peers.clone(),
         tx: tx.clone(),
     };
@@ -1248,6 +1272,7 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
         id: cfg.device_id.clone(),
         public,
         port: tcp_port,
+        default_port: cfg.port,
         endpoint: net::local_endpoint(tcp_port),
         auto_accept_mb: ui.auto_accept() / 1048576,
         auto_reconnect: cfg.auto_reconnect,

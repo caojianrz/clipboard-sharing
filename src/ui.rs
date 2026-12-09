@@ -24,6 +24,8 @@ pub struct StateInfo {
     pub id: String,
     pub public: String,
     pub port: u16,
+    /// 配置的端口（面板上可改）。与实际不一致说明配置端口被占用了。
+    pub default_port: u16,
     /// 本机监听地址，`ip:port`。让别人照着这个填。
     pub endpoint: String,
     pub auto_accept_mb: u64,

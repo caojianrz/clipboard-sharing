@@ -300,6 +300,35 @@
         outline: none;
         border-color: var(--accent);
       }
+      .port-set {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex: none;
+      }
+      .port-set input {
+        width: 62px;
+        padding: 4px 6px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+        text-align: center;
+      }
+      .port-set input:focus {
+        outline: none;
+        border-color: var(--accent);
+      }
+      .port-set .btn {
+        padding: 4px 10px;
+        font-size: 11.5px;
+      }
+      .hint .warnline {
+        color: var(--warn);
+      }
       .addrow {
         display: flex;
         gap: 8px;
@@ -807,6 +836,16 @@
           </div>
           <div class="swrow">
             <div class="swtext">
+              <div class="sw-title">监听端口</div>
+              <div class="sw-sub" id="portSub">对方只填 IP 时按这个端口连，两端要一致</div>
+            </div>
+            <div class="port-set">
+              <input id="portInput" type="text" inputmode="numeric" maxlength="5" />
+              <button class="btn" id="portBtn">保存</button>
+            </div>
+          </div>
+          <div class="swrow">
+            <div class="swtext">
               <div class="sw-title">接收确认倒计时</div>
               <div class="sw-sub">超时未处理自动拒收；0 分 0 秒 = 不自动</div>
             </div>
@@ -915,8 +954,13 @@
         if (!s) return;
         el("devname").textContent = s.name + " · " + s.home;
         el("devname").title = s.home;
+        // 配置的端口被占用时会临时退到随机端口，这行必须说清楚，否则用户会一直填错端口
+        const busy =
+          s.default_port && s.port && s.port !== s.default_port
+            ? `<div class="warnline">配置的 ${s.default_port} 被占用，实际在用 ${s.port}；可在下面「监听端口」里换一个</div>`
+            : "";
         el("myAddr").innerHTML =
-          "本机地址 <b>" + ESC(s.endpoint || "") + "</b> · 让对方填这个";
+          "本机地址 <b>" + ESC(s.endpoint || "") + "</b> · 让对方填这个" + busy;
         // 在线台数以设备列表为准：peers 事件可能早于页面加载，设备快照会补上
         const n = state.devices.filter((d) => d.online).length;
         const dot = el("dot");
@@ -1352,6 +1396,41 @@
       el("offerMin").onchange = saveOfferTimeout;
       el("offerSec").onchange = saveOfferTimeout;
 
+      // 监听端口：写盘即可，真正绑定要等下次启动，所以保存后把按钮换成「重启生效」。
+      // 端口被别的程序占用时程序会临时退到随机端口，那种情况看上面「本机地址」那行。
+      async function savePort() {
+        const raw = (el("portInput").value || "").trim();
+        const v = Number(raw);
+        if (!Number.isInteger(v) || v < 1024 || v > 65535) {
+          toast("端口要填 1024–65535 之间的整数", "err");
+          el("portInput").value = String(state.info?.default_port || 48621);
+          return;
+        }
+        try {
+          const changed = await invoke("set_port", { port: v });
+          if (!changed) {
+            toast("端口没变");
+            return;
+          }
+          el("portBtn").textContent = "重启生效";
+          el("portBtn").dataset.pending = "1";
+          el("portSub").textContent = `已保存 ${v}，重启 ClipShare 后生效`;
+        } catch (e) {
+          toast(String(e), "err");
+        }
+      }
+      el("portBtn").onclick = () => {
+        if (el("portBtn").dataset.pending) {
+          toast("正在重启…");
+          invoke("restart_app").catch(() => {});
+          return;
+        }
+        savePort();
+      };
+      el("portInput").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") savePort();
+      });
+
       el("pauseBtn").onclick = async () => {
         state.paused = !state.paused;
         await invoke("set_paused", { paused: state.paused });
@@ -1372,6 +1451,11 @@
         const opt = [...el("autoAccept").options].find((o) => Number(o.value) === mb);
         el("autoAccept").value = opt ? String(mb) : "20";
         el("autoReconnect").checked = !!s.auto_reconnect;
+        // 端口输入框只在「还没保存过、等着重启」时锁定，否则每次 state 事件都会把它刷掉；
+        // 正在输入的时候也别抢用户手里的值
+        if (!el("portBtn").dataset.pending && document.activeElement !== el("portInput")) {
+          el("portInput").value = String(s.default_port || 48621);
+        }
         const t = Number(s.offer_timeout_secs) || 0;
         el("offerMin").value = String(Math.floor(t / 60));
         el("offerSec").value = String(t % 60);

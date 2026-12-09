@@ -7,6 +7,12 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
+/// 默认监听端口。对方只填 IP 时也按这个端口算，所以两端默认值必须一致。
+pub const DEFAULT_PORT: u16 = 48621;
+
+/// 1024 以下要 root/管理员权限，让用户填进去只会得到一个「bind 失败」的困惑。
+pub const MIN_PORT: u16 = 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     /// 启动时自动重连已配对过的设备。
@@ -18,10 +24,20 @@ pub struct Settings {
     /// 接收文件确认框的倒计时（秒）。到点未处理自动拒收；0 表示不自动。
     #[serde(default = "default_offer_timeout")]
     pub offer_timeout_secs: u64,
+    /// 监听端口，同时也是「只填 IP 时」用的那个端口。
+    ///
+    /// 固定下来是为了让两台机器都省事：默认 48621，被别的程序占了就在面板上改，
+    /// 改完两端填同一个值即可，不用每次连都写 `IP:端口`。
+    #[serde(default = "default_port")]
+    pub port: u16,
 }
 
 fn default_offer_timeout() -> u64 {
     180
+}
+
+fn default_port() -> u16 {
+    DEFAULT_PORT
 }
 
 impl Default for Settings {
@@ -29,6 +45,7 @@ impl Default for Settings {
         Self {
             auto_reconnect: false,
             offer_timeout_secs: default_offer_timeout(),
+            port: DEFAULT_PORT,
         }
     }
 }
@@ -40,7 +57,21 @@ impl Settings {
         if let Ok(v) = std::env::var("CLIPSHARE_AUTO_RECONNECT") {
             s.auto_reconnect = v == "1" || v.eq_ignore_ascii_case("true");
         }
+        if let Ok(v) = std::env::var("CLIPSHARE_PORT") {
+            if let Ok(p) = v.parse::<u16>() {
+                s.port = p;
+            }
+        }
         s
+    }
+
+    /// 端口配置得离谱（0、80 这种）时退回默认值，别让一次手滑把程序卡在 bind 失败上。
+    pub fn port_or_default(&self) -> u16 {
+        if self.port >= MIN_PORT {
+            self.port
+        } else {
+            DEFAULT_PORT
+        }
     }
 
     /// 只读盘，不看环境变量。测试用它，免得被外面导出的变量搅乱。
@@ -80,12 +111,28 @@ mod tests {
         let s = Settings {
             auto_reconnect: true,
             offer_timeout_secs: 45,
+            port: 59280,
         };
         s.save(&dir);
         let back = Settings::load_file(&dir);
         assert!(back.auto_reconnect);
         assert_eq!(back.offer_timeout_secs, 45);
+        assert_eq!(back.port_or_default(), 59280);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_port_falls_back_to_default() {
+        // 老版本的 settings.json 里没有 port 字段
+        let s: Settings = serde_json::from_str(r#"{"auto_reconnect":true}"#).unwrap();
+        assert_eq!(s.port_or_default(), DEFAULT_PORT);
+        // 手滑写成 0 或特权端口：按默认值走，不 bind 一个注定失败的端口
+        let s: Settings = serde_json::from_str(r#"{"port":0}"#).unwrap();
+        assert_eq!(s.port_or_default(), DEFAULT_PORT);
+        let s: Settings = serde_json::from_str(r#"{"port":80}"#).unwrap();
+        assert_eq!(s.port_or_default(), DEFAULT_PORT);
+        let s: Settings = serde_json::from_str(r#"{"port":59280}"#).unwrap();
+        assert_eq!(s.port_or_default(), 59280);
     }
 
     #[test]
