@@ -14,7 +14,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+/// 文件确认窗的 label。它和主面板是两个窗口：确认窗只是「收不收」这一件事，
+/// 关掉它不影响主面板，主面板收进托盘时它也能单独弹出来。
+const OFFER_WINDOW: &str = "offer";
 
 #[derive(Serialize, Clone)]
 struct PairRequest {
@@ -61,6 +65,9 @@ pub struct AppUi {
     /// 设备列表快照：启动时引擎会比 webview 先推送，事件没人接，
     /// 所以留一份让前端能主动来拉。
     devices: Mutex<Vec<crate::ui::DeviceInfo>>,
+    /// 还没被回答的文件提议，按到达顺序排队。确认窗是后建的窗口，
+    /// 建窗那一刻前端还没加载完，事件必然收不到，所以列表由 Rust 持有、窗口来拉。
+    offers: Mutex<Vec<OfferInfo>>,
     /// 面板上会被改、且要跨重启记住的偏好
     settings: Mutex<crate::settings::Settings>,
     /// settings.json 的落盘位置
@@ -94,6 +101,7 @@ impl AppUi {
             pending: Mutex::new(None),
             tries: Mutex::new(std::collections::HashMap::new()),
             devices: Mutex::new(Vec::new()),
+            offers: Mutex::new(Vec::new()),
             settings: Mutex::new(crate::settings::Settings {
                 auto_reconnect,
                 offer_timeout_secs,
@@ -134,6 +142,48 @@ impl AppUi {
             .map(|want| want == code.trim())
             .unwrap_or(false)
     }
+
+    /// 一条提议有了结论（接收/拒绝/超时/被撤回）：从队列里摘掉，
+    /// 队列空了就把确认窗收起来。窗口只看这份队列，自己不留状态。
+    fn drop_offer(&self, id: &str) {
+        let empty = {
+            let mut list = self.offers.lock().unwrap();
+            list.retain(|o| o.id != id);
+            list.is_empty()
+        };
+        if !empty {
+            return;
+        }
+        // 稍等一下再收：刚点完「接收」时窗口正显示「已接收，正在传输…」，
+        // 立刻消失会像是点了个没反应的按钮。这期间可能又来了新提议，收之前再确认一次。
+        let app = self.app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(450));
+            let still_empty = app
+                .try_state::<Arc<AppUi>>()
+                .map(|ui| ui.offers.lock().unwrap().is_empty())
+                .unwrap_or(true);
+            if still_empty {
+                hide_offer_window(&app);
+            }
+        });
+    }
+
+    /// 用户直接关掉确认窗 = 全部拒收。
+    ///
+    /// 不这么做的话，等待线程要一直挂到倒计时结束，发起方那边也一直显示「等待对方确认」，
+    /// 而收方屏幕上已经什么都没有了——那才是最让人困惑的状态。
+    fn reject_all_offers(&self) {
+        let ids: Vec<String> = {
+            let mut list = self.offers.lock().unwrap();
+            let ids = list.iter().map(|o| o.id.clone()).collect();
+            list.clear();
+            ids
+        };
+        for id in ids {
+            self.prompter.answer(&id, false);
+        }
+    }
 }
 
 impl Ui for AppUi {
@@ -158,12 +208,21 @@ impl Ui for AppUi {
     }
 
     fn offer(&self, o: OfferInfo) {
-        self.fire("offer", o);
-        show_window(&self.app);
+        {
+            let mut list = self.offers.lock().unwrap();
+            match list.iter_mut().find(|x| x.id == o.id) {
+                Some(slot) => *slot = o.clone(),
+                None => list.push(o.clone()),
+            }
+        }
+        self.fire("offer", o.clone());
+        // 只弹确认窗，不再把主面板拽到前台——收文件这件事跟面板没关系。
+        show_offer_window(&self.app, &o);
     }
 
     fn offer_done(&self, id: &str) {
         self.fire("offer-done", id.to_string());
+        self.drop_offer(id);
     }
 
     fn offer_sent(&self, o: Outgoing) {
@@ -295,6 +354,72 @@ fn show_window(app: &AppHandle) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+    }
+}
+
+/// 确认窗的初始高度，按清单行数估：只发一个文件时窗口就该小一点，像个对话框；
+/// 行数多了到上限后列表自己滚，窗口不再长。这个值只用于建窗那一刻，
+/// 建好之后页面会量出真实高度再改（见 `fit_offer_window`）。
+///
+/// 这里算的是**客户端**高度（标题栏由系统另加），常量来自 `ui/offer.html` 的
+/// 排版：上下留白 32 + 头像行 40 + 提示条 58 + 倒计时 26 + 按钮行 48 + 列表上边距 10。
+fn offer_window_height(o: &OfferInfo) -> f64 {
+    let rows = o.entries.len().max(1) as f64;
+    let list = (rows * 28.0).clamp(32.0, 380.0);
+    (214.0 + list).clamp(246.0, 640.0)
+}
+
+/// 弹出「收不收这批文件」的确认窗。
+///
+/// 窗口是懒建的：平时不存在，第一次有提议才创建，之后复用。放在主窗口里做模态框
+/// 有个硬伤——主面板经常在托盘里（`visible: false`），用户必须先被打扰地叫出面板
+/// 才能看到确认框；而这一步恰好是他最不想做的。
+///
+/// 置顶 + 不出现在任务栏，是「像个对话框」的关键：任务栏里多一个条目会被当成
+/// 第二个应用窗口，而置顶保证它不会一弹出来就被别的窗口盖住。
+fn show_offer_window(app: &AppHandle, o: &OfferInfo) {
+    let height = offer_window_height(o);
+    if let Some(w) = app.get_webview_window(OFFER_WINDOW) {
+        resize_offer_window(&w, height);
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    } else {
+        let built = WebviewWindowBuilder::new(
+            app,
+            OFFER_WINDOW,
+            WebviewUrl::App("offer.html".into()),
+        )
+        .title("接收文件")
+        .inner_size(432.0, height)
+        .resizable(false)
+        .minimizable(false)
+        .maximizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .center()
+        .focused(true)
+        .build();
+        if let Err(e) = built {
+            // 建不出来就只能靠倒计时兜底了，至少要留下线索
+            eprintln!("[ui] 确认窗创建失败: {e}");
+            return;
+        }
+    }
+    // macOS：应用在后台时，光 set_focus 未必能把窗口带到最前，得先把整个应用亮出来
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
+}
+
+/// 收起来，不销毁。
+///
+/// 销毁看着更省资源，但踩过一个坑：`destroy()` 之后窗口句柄在 Tauri 的注册表里
+/// 还会存活一小会儿，紧接着下一条提议进来 `get_webview_window` 仍然返回 Some，
+/// 于是「以为已存在 → show()」作用在一个正在销毁的窗口上，结果是**什么都不显示**。
+/// 隐藏没有这个问题，而且复用同一个 webview 比重新建一个快——确认框要的是「立刻出现」。
+fn hide_offer_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(OFFER_WINDOW) {
+        let _ = w.hide();
     }
 }
 
@@ -479,6 +604,33 @@ fn get_devices(ui: State<'_, Arc<AppUi>>) -> Vec<crate::ui::DeviceInfo> {
     ui.devices.lock().unwrap().clone()
 }
 
+/// 把确认窗的高度设成 `inner`（客户区）。
+///
+/// 平台差异是真事：同一个 `set_size`，macOS 上按外框算（标题栏那 30 多像素会从内容里
+/// 扣掉），Windows/Linux 上按客户区算。这里不猜也不纠偏——真正量得到窗口大小的是页面
+/// （`window.innerHeight`），补偿在 `ui/offer.html` 的 `fitWindow` 里做。
+fn resize_offer_window(w: &tauri::WebviewWindow, inner: f64) {
+    let _ = w.set_size(tauri::Size::Logical(tauri::LogicalSize::new(432.0, inner)));
+}
+
+/// 确认窗自己量出来的内容高度。按行数估算总会差几像素（字体、行高、系统缩放各不相同），
+/// 差出来的结果是莫名多一条滚动条或多一块空白，所以让页面把实测值报回来。
+#[tauri::command]
+fn fit_offer_window(window: tauri::WebviewWindow, height: f64) -> bool {
+    if window.label() != OFFER_WINDOW || !height.is_finite() {
+        return false;
+    }
+    resize_offer_window(&window, height.clamp(200.0, 760.0));
+    true
+}
+
+/// 还没被回答的文件提议。确认窗加载完成比自己被创建晚，事件赶不上，
+/// 所以窗口一就绪就来拉这份权威列表。
+#[tauri::command]
+fn get_offers(ui: State<'_, Arc<AppUi>>) -> Vec<OfferInfo> {
+    ui.offers.lock().unwrap().clone()
+}
+
 #[tauri::command]
 fn get_cache(ui: State<'_, Arc<AppUi>>) -> Option<CacheInfo> {
     ui.cache.lock().unwrap().clone()
@@ -545,6 +697,8 @@ pub fn run() -> anyhow::Result<()> {
             open_inbox,
             get_cache,
             get_devices,
+            get_offers,
+            fit_offer_window,
             clean_cache,
             ui_ready,
             quit_app
@@ -582,6 +736,16 @@ pub fn run() -> anyhow::Result<()> {
         .on_window_event(|window, event| {
             // 关窗口 = 收进托盘，同步不中断。这是剪贴板工具的常识行为。
             if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == OFFER_WINDOW {
+                    // 确认窗没有「最小化到托盘」这回事：要么收、要么不收。
+                    // 关掉它就当拒收，否则等待线程要挂到倒计时结束，发起方一直干等。
+                    api.prevent_close();
+                    if let Some(ui) = window.app_handle().try_state::<Arc<AppUi>>() {
+                        ui.reject_all_offers();
+                    }
+                    let _ = window.hide();
+                    return;
+                }
                 api.prevent_close();
                 let _ = window.hide();
             }

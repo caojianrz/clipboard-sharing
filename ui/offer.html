@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>接收文件</title>
+    <style>
+      /* 这一页是独立窗口（label: offer），不是主面板里的模态框。
+         配色、按钮、字重都跟主面板一套，看起来才像同一个应用。 */
+      :root {
+        --bg: #f2f2f7;
+        --card: #ffffff;
+        --line: rgba(0, 0, 0, 0.07);
+        --text: #1c1c1e;
+        --sub: #8a8a8e;
+        --accent: #2563eb;
+        --warn: #b45309;
+        --err: #b91c1c;
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.05), 0 8px 24px rgba(0, 0, 0, 0.06);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #1c1c1e;
+          --card: #2c2c2e;
+          --line: rgba(255, 255, 255, 0.09);
+          --text: #f2f2f7;
+          --sub: #98989f;
+          --accent: #4f86f7;
+          --warn: #fbbf24;
+          --err: #f87171;
+          --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 30px rgba(0, 0, 0, 0.35);
+        }
+      }
+      * {
+        box-sizing: border-box;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+      html,
+      body {
+        margin: 0;
+        min-height: 100%;
+      }
+      body {
+        background: var(--card);
+        color: var(--text);
+        font: 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+          "Microsoft YaHei", system-ui, sans-serif;
+        overflow: hidden;
+      }
+      /* 故意不设 height:100%：卡片高度就等于内容高度，窗口才能按它精确改大小
+         （量 getBoundingClientRect 就是真实需要的客户端高度，不用拼凑各项边距） */
+      .card {
+        display: flex;
+        flex-direction: column;
+        padding: 16px 18px 16px;
+      }
+
+      .head {
+        display: flex;
+        align-items: center;
+        gap: 11px;
+      }
+      .logo {
+        width: 40px;
+        height: 40px;
+        border-radius: 10px;
+        flex: none;
+      }
+      .headtext {
+        min-width: 0;
+      }
+      .title {
+        font-size: 15px;
+        font-weight: 650;
+        letter-spacing: 0.1px;
+      }
+      .sub {
+        margin-top: 2px;
+        font-size: 12px;
+        color: var(--sub);
+      }
+
+      .warnline {
+        margin-top: 12px;
+        font-size: 11.5px;
+        color: var(--warn);
+        background: rgba(251, 191, 36, 0.12);
+        border-radius: 8px;
+        padding: 8px 10px;
+        line-height: 1.45;
+      }
+      .countdown {
+        margin-top: 10px;
+        font-size: 11.5px;
+        color: var(--sub);
+        font-variant-numeric: tabular-nums;
+      }
+      .countdown.urgent {
+        color: var(--err);
+        font-weight: 600;
+      }
+
+      /* flex 里的滚动区必须 min-height:0，否则内容多了会把底部按钮顶出窗口 */
+      .list {
+        flex: 0 0 auto;
+        min-height: 44px;
+        max-height: 380px;
+        margin-top: 10px;
+        overflow-y: auto;
+        border: 1px solid var(--line);
+        border-radius: 9px;
+      }
+      .list:empty::after {
+        content: "（清单为空）";
+        display: block;
+        padding: 12px;
+        color: var(--sub);
+        font-size: 11.5px;
+      }
+      /* 显式指定滚动条：macOS 默认悬浮不占位，Windows/Linux 又会画得又宽又丑 */
+      .list::-webkit-scrollbar {
+        width: 8px;
+      }
+      .list::-webkit-scrollbar-thumb {
+        background: var(--line);
+        border-radius: 4px;
+      }
+      .filerow {
+        display: flex;
+        gap: 8px;
+        padding: 6px 10px;
+        font-size: 11.5px;
+        border-top: 1px solid var(--line);
+      }
+      .filerow:first-child {
+        border-top: none;
+      }
+      .filerow .rel {
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        /* 文件名允许选中：有时候用户要靠它判断这是哪一版 */
+        -webkit-user-select: text;
+        user-select: text;
+      }
+      .filerow .sz {
+        color: var(--sub);
+        font-variant-numeric: tabular-nums;
+        flex: none;
+      }
+
+      /* 结论态（已接收/已拒收）：其他元素都没意义了，只留标题 */
+      body.settled .warnline,
+      body.settled .countdown,
+      body.settled .list,
+      body.settled .foot {
+        display: none;
+      }
+      body.settled .card {
+        justify-content: center;
+      }
+
+      .foot {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 14px;
+      }
+      .hint {
+        flex: 1;
+        font-size: 11px;
+        color: var(--sub);
+        line-height: 1.35;
+      }
+      .btn {
+        font: inherit;
+        font-size: 12.5px;
+        font-weight: 550;
+        color: var(--text);
+        background: var(--bg);
+        border: none;
+        border-radius: 8px;
+        padding: 8px 16px;
+        cursor: pointer;
+        box-shadow: var(--shadow);
+        flex: none;
+      }
+      .btn:hover {
+        filter: brightness(0.97);
+      }
+      .btn:active {
+        transform: translateY(0.5px);
+      }
+      .btn:disabled {
+        opacity: 0.5;
+        cursor: default;
+        filter: none;
+      }
+      .btn.primary {
+        background: var(--accent);
+        color: #fff;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="head">
+        <img class="logo" src="icon.png" alt="" />
+        <div class="headtext">
+          <div class="title" id="title">正在读取…</div>
+          <div class="sub" id="sub"></div>
+        </div>
+      </div>
+      <div class="warnline">
+        确认后才会开始传输。传输完成前剪贴板不会变化，现在粘贴会是上一次的内容。
+      </div>
+      <div class="countdown" id="countdown"></div>
+      <div class="list" id="list"></div>
+      <div class="foot">
+        <div class="hint" id="hint">Enter 接收 · Esc 拒绝</div>
+        <button class="btn" id="reject">拒绝</button>
+        <button class="btn primary" id="accept">接收</button>
+      </div>
+    </div>
+
+    <script>
+      const TAURI = window.__TAURI__;
+      const invoke = TAURI.core.invoke;
+      const listen = TAURI.event.listen;
+
+      const el = (id) => document.getElementById(id);
+      const ESC = (s) =>
+        String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+      function size(v) {
+        if (!v) return "0 B";
+        if (v >= 1073741824) return (v / 1073741824).toFixed(2) + " GB";
+        if (v >= 1048576) return (v / 1048576).toFixed(1) + " MB";
+        if (v >= 1024) return Math.round(v / 1024) + " KB";
+        return v + " B";
+      }
+
+      // 队列的唯一权威在 Rust（AppUi.offers）：窗口是后建的，页面加载晚于事件，
+      // 所以启动和每次事件之后都重新拉一遍，本地不做增量维护。
+      let offers = [];
+      let answering = false;
+      let timer = null;
+      // 刚点完「接收/拒绝」时窗口还会留 0.45 秒（Rust 侧延迟收起），
+      // 这段时间显示结论，而不是一片空白
+      let settledNote = "";
+
+      function stopTimer() {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      }
+
+      function rows(o) {
+        const shown = o.entries.slice(0, 60);
+        const files = shown.filter((e) => !e.dir).length;
+        const rest = o.entries.length - shown.length;
+        // entries 在引擎侧最多带 60 条，超出时只知道文件总数
+        const truncatedOnly = rest === 0 && o.count > files;
+        return (
+          shown
+            .map(
+              (e) =>
+                `<div class="filerow"><span class="rel">${ESC(e.rel)}${e.dir ? "/" : ""}</span><span class="sz">${
+                  e.dir ? "" : size(e.size)
+                }</span></div>`
+            )
+            .join("") +
+          (rest > 0 ? `<div class="filerow"><span class="rel">…还有 ${rest} 项</span></div>` : "") +
+          (truncatedOnly
+            ? `<div class="filerow"><span class="rel">…共 ${o.count} 个文件</span></div>`
+            : "")
+        );
+      }
+
+      function startCountdown(o) {
+        stopTimer();
+        const box = el("countdown");
+        box.classList.remove("urgent");
+        if (!o.timeout_secs) {
+          box.textContent = "不会自动拒收，需要你手动选择";
+          return;
+        }
+        // 倒计时只做展示：真正到点由引擎兜底（拒收 + 清掉半截目录），
+        // 这里到 0 就停在「正在自动拒收」，别抢着回答。
+        let left = o.timeout_secs;
+        const tick = () => {
+          if (left <= 0) {
+            stopTimer();
+            box.textContent = "正在自动拒收…";
+            box.classList.add("urgent");
+            return;
+          }
+          box.textContent = `${left} 秒后自动拒收`;
+          box.classList.toggle("urgent", left <= 10);
+          left -= 1;
+        };
+        tick();
+        timer = setInterval(tick, 1000);
+      }
+
+      function paint() {
+        const o = offers[0];
+        if (!o) {
+          stopTimer();
+          document.body.classList.toggle("settled", !!settledNote);
+          el("title").textContent = settledNote;
+          el("sub").textContent = "";
+          el("countdown").textContent = "";
+          el("list").innerHTML = "";
+          el("hint").textContent = "";
+          el("accept").disabled = true;
+          el("reject").disabled = true;
+          return;
+        }
+        document.body.classList.remove("settled");
+        settledNote = "";
+        el("title").textContent = `${o.peer} 想发送 ${o.count} 个文件`;
+        el("sub").textContent = `共 ${size(o.total)} · 接收完成前不会占用你现在的剪贴板`;
+        el("list").innerHTML = rows(o);
+        el("list").scrollTop = 0;
+        // 同时来多批时排队显示：先到先问，其余等这一条有结论
+        el("hint").textContent =
+          offers.length > 1
+            ? `还有 ${offers.length - 1} 个待确认 · 关闭窗口 = 拒收`
+            : "Enter 接收 · Esc 拒绝 · 关闭窗口 = 拒收";
+        el("accept").disabled = false;
+        el("reject").disabled = false;
+        startCountdown(o);
+        fitWindow();
+      }
+
+      // 窗口高度按内容来：只发一个文件时窗口就该小一点，像个对话框。
+      // Rust 侧只能按行数估（它看不到字体和系统缩放），差几像素就会出滚动条或多出空白，
+      // 所以这里把实测高度报回去让它照着改。
+      function contentHeight() {
+        // .card 没有固定高度，rect.height 就是内容高（含 padding 和外边距之外的自身尺寸）
+        return document.querySelector(".card").getBoundingClientRect().height;
+      }
+
+      // 把窗口调到刚好装下内容。
+      //
+      // 「内容多高就设多高」在 macOS 上会差一个标题栏：同一个 set_size，macOS 按外框算、
+      // Windows/Linux 按客户区算。所以设完之后量一次 window.innerHeight（页面这边才量得准），
+      // 只补「标题栏量级」（2~80px）的差，且只补一次——读数滞后时如果反复纠偏，
+      // 窗口会被越撑越大（踩过这个坑）。
+      async function fitWindow() {
+        const want = Math.ceil(contentHeight() + 1);
+        try {
+          await invoke("fit_offer_window", { height: want });
+        } catch (e) {
+          return; // 命令不可用就按创建时的估算高度显示，不影响功能
+        }
+        // 等 resize 落地，再连读两次：两次一致才算稳
+        await new Promise((r) => setTimeout(r, 180));
+        let got = window.innerHeight;
+        await new Promise((r) => setTimeout(r, 120));
+        got = window.innerHeight;
+        const delta = want - got;
+        if (delta > 2 && delta < 80) {
+          try {
+            await invoke("fit_offer_window", { height: want + delta });
+          } catch (e) {}
+        }
+      }
+
+      async function refresh() {
+        try {
+          const list = await invoke("get_offers");
+          offers = Array.isArray(list) ? list : [];
+        } catch (e) {
+          // IPC 还没就绪（极少见）：保持现状，等下一个事件
+        }
+        answering = false;
+        paint();
+      }
+
+      async function decide(ok) {
+        if (answering) return;
+        const o = offers[0];
+        if (!o) return;
+        answering = true;
+        el("accept").disabled = true;
+        el("reject").disabled = true;
+        el("countdown").classList.remove("urgent");
+        el("countdown").textContent = ok ? "正在接收…" : "已拒绝";
+        stopTimer();
+        // 先在本地摘掉，避免等 IPC 回来这段时间里被连点第二下
+        offers = offers.slice(1);
+        let accepted = false;
+        try {
+          accepted = await invoke("answer", { key: o.id, ok });
+        } catch (e) {
+          accepted = false;
+        }
+        if (!accepted) {
+          // 已经超时、被撤回，或另一处已经回答过了：以 Rust 的队列为准
+          await refresh();
+          return;
+        }
+        answering = false;
+        if (offers.length) {
+          paint();
+          return;
+        }
+        // 队列空了：Rust 那边稍后会把这个窗口收起来，这里先显示结论
+        settledNote = ok ? "已接收，正在传输…" : "已拒收";
+        paint();
+      }
+
+      el("accept").onclick = () => decide(true);
+      el("reject").onclick = () => decide(false);
+
+      // 窗口每次被叫出来都要重新拉一次：隐藏期间队列可能已经变了，
+      // 而窗口被复用时页面不会重新加载。
+      window.addEventListener("focus", () => refresh());
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") decide(true);
+        else if (e.key === "Escape") decide(false);
+      });
+
+      (async () => {
+        await listen("offer", () => refresh());
+        await listen("offer-done", () => refresh());
+        await listen("offer-settled", () => refresh());
+        await refresh();
+      })();
+    </script>
+  </body>
+</html>

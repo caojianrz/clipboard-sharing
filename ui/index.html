@@ -916,12 +916,8 @@
         transfers: new Map(),
         // 已发出、等对方点确认的清单：id → {id, count, total}
         pending: new Map(),
-        // 收到但还没弹出来的确认框（多台设备同时发来时会排队）
-        offers: [],
         paused: false,
         cache: null,
-        // 文件确认框倒计时的定时器
-        offerTimer: null,
       };
 
       function humanSize(v) {
@@ -1187,105 +1183,9 @@
 
       // ---------- 弹框 ----------
       function closeModal() {
-        if (state.offerTimer) {
-          clearInterval(state.offerTimer);
-          state.offerTimer = null;
-        }
         el("modal-root").innerHTML = "";
-        state.offerKey = null;
         state.pairKey = null;
         state.codeKey = null;
-      }
-
-      function showOffer(o) {
-        state.offerKey = o.id;
-        const shown = o.entries.slice(0, 40);
-        const files = shown.filter((e) => !e.dir).length;
-        const rest = o.entries.length - shown.length;
-        // entries 在引擎侧最多带 60 条，超出时只知道文件总数
-        const truncatedOnly = rest === 0 && o.count > files;
-        el("modal-root").innerHTML = `
-          <div class="overlay">
-            <div class="modal">
-              <h2>${ESC(o.peer)} 想发送 ${o.count} 个文件</h2>
-              <p>共 ${size(o.total)}，接收完成前不会占用你现在的剪贴板</p>
-              <div class="warnline">确认后才会开始传输。传输完成前剪贴板不会变化，现在粘贴会是上一次的内容。</div>
-              <div class="countdown" id="offerCountdown"></div>
-              <div class="filelist">
-                ${shown
-                  .map(
-                    (e) =>
-                      `<div class="filerow"><span class="rel">${ESC(e.rel)}${e.dir ? "/" : ""}</span><span class="sz">${e.dir ? "" : size(e.size)}</span></div>`
-                  )
-                  .join("")}
-                ${rest > 0 ? `<div class="filerow"><span class="rel">…还有 ${rest} 项</span></div>` : ""}
-                ${truncatedOnly ? `<div class="filerow"><span class="rel">…共 ${o.count} 个文件</span></div>` : ""}
-              </div>
-              <div class="actions">
-                <button class="btn" id="offerReject">拒绝</button>
-                <button class="btn primary" id="offerAccept">接收</button>
-              </div>
-            </div>
-          </div>`;
-        el("offerAccept").onclick = () => answerOffer(true);
-        el("offerReject").onclick = () => answerOffer(false);
-        el("offerAccept").focus();
-
-        // 倒计时：引擎侧是权威超时（到点自动拒收并清理半截目录）。
-        // 这里只做展示，到 0 后等引擎的 offer-done 关闭，避免两边抢答。
-        clearInterval(state.offerTimer);
-        state.offerTimer = null;
-        const cd = el("offerCountdown");
-        if (o.timeout_secs > 0) {
-          let left = o.timeout_secs;
-          const tick = () => {
-            const box = el("offerCountdown");
-            if (!box) {
-              clearInterval(state.offerTimer);
-              state.offerTimer = null;
-              return;
-            }
-            if (left <= 0) {
-              clearInterval(state.offerTimer);
-              state.offerTimer = null;
-              box.textContent = "正在自动拒收…";
-              box.classList.add("urgent");
-              return;
-            }
-            box.textContent = `${left} 秒后自动拒收`;
-            box.classList.toggle("urgent", left <= 10);
-            left -= 1;
-          };
-          tick();
-          state.offerTimer = setInterval(tick, 1000);
-        } else {
-          cd.textContent = "不会自动拒收，需要你手动选择";
-        }
-      }
-
-      // 收到提议：同一时间只显示一个，其余排队。
-      // 发起方再复制内容时会先发撤回，被顶掉的那条会自己从队列里消失。
-      function enqueueOffer(o) {
-        if (state.offerKey === o.id || state.offers.some((x) => x.id === o.id)) return;
-        state.offers.push(o);
-        renderNextOffer();
-      }
-
-      function renderNextOffer() {
-        if (state.offerKey) return;
-        // 配对码框优先：连接还没走完，不该被文件确认框顶掉
-        if (state.pairKey || state.codeKey) return;
-        if (!state.offers.length) return;
-        showOffer(state.offers[0]);
-      }
-
-      async function answerOffer(ok) {
-        const key = state.offerKey;
-        if (!key) return;
-        state.offers = state.offers.filter((o) => o.id !== key);
-        closeModal();
-        await invoke("answer", { key, ok });
-        renderNextOffer();
       }
 
       // 被连入：显示配对码，让对面的使用者念给发起方
@@ -1314,7 +1214,6 @@
         if (!key) return;
         closeModal();
         await invoke("answer", { key, ok });
-        renderNextOffer();
       }
 
       // 主动连入：只给输入框，不给码——码得从对方屏幕上抄
@@ -1364,10 +1263,8 @@
           return;
         }
         const ok = await invoke("submit_code", { key, code });
-        if (ok) {
-          closeModal();
-          renderNextOffer();
-        } else codeFail("不对。再核对一下对方屏幕上那 6 位");
+        if (ok) closeModal();
+        else codeFail("不对。再核对一下对方屏幕上那 6 位");
       }
 
       async function answerCode(ok) {
@@ -1375,18 +1272,15 @@
         if (!key) return;
         closeModal();
         await invoke("answer", { key, ok });
-        renderNextOffer();
       }
 
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
-          if (state.offerKey) answerOffer(false);
-          else if (state.pairKey) answerPair(false);
+          if (state.pairKey) answerPair(false);
           else if (state.codeKey) answerCode(false);
         }
         if (e.key === "Enter") {
-          if (state.offerKey) answerOffer(true);
-          else if (state.pairKey) answerPair(true);
+          if (state.pairKey) answerPair(true);
         }
       });
 
@@ -1568,16 +1462,6 @@
             renderTransfers();
           }
         });
-        listen("offer", (e) => enqueueOffer(e.payload));
-        listen("offer-done", (e) => {
-          // 按 id 关：超时或撤回的是哪一条，就只能关哪一条
-          const id = e.payload;
-          state.offers = state.offers.filter((o) => o.id !== id);
-          if (state.offerKey === id) {
-            closeModal();
-            renderNextOffer();
-          }
-        });
         listen("offer-sent", (e) => {
           state.pending.set(e.payload.id, e.payload);
           renderTransfers();
@@ -1588,10 +1472,7 @@
         });
         listen("pair-request", (e) => showPair(e.payload));
         listen("pair-code", (e) => showCode(e.payload));
-        listen("pair-done", () => {
-          closeModal();
-          renderNextOffer();
-        });
+        listen("pair-done", () => closeModal());
         listen("paused", (e) => {
           state.paused = !!e.payload;
           syncPauseUi();
