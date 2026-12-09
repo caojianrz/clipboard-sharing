@@ -12,6 +12,7 @@
 - icons/tray.png       macOS 菜单栏模板图：纯黑 + alpha，系统按深浅色自动反色
 - icons/tray-color.png Windows / Linux 托盘：彩色小牌子。黑色剪影在 Ubuntu 默认的
                        深色顶栏上直接隐形，而 Linux 没有 macOS 的 template 反色机制
+- ui/icon.png          主界面左上角那个 34px 的 logo（前端 static 资源，得单独放一份）
 
 用法: python3 tools/gen_icons.py
 """
@@ -24,6 +25,7 @@ from array import array
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "icons")
+UI = os.path.join(ROOT, "ui")
 SOURCE = os.path.join(OUT, "source", "app-icon.png")
 
 # macOS 官方图标网格：1024 画布里主体占 824，四周各 100
@@ -546,6 +548,8 @@ def main():
     write_png(os.path.join(OUT, "128x128@2x.png"), resize_canvas(master, 256))
     write_png(os.path.join(OUT, "tray.png"), draw_tray_mono(64))
     write_png(os.path.join(OUT, "tray-color.png"), tray_color(master, 64))
+    # 界面里 .logo 是 34px，留到 128 给 3x 屏也不糊
+    write_png(os.path.join(UI, "icon.png"), resize_canvas(master, 128))
     write_ico(os.path.join(OUT, "icon.ico"), master, [16, 24, 32, 48, 64, 128, 256])
     write_icns(master)
 
