@@ -20,6 +20,11 @@ pub enum Msg {
     Hello {
         device_id: String,
         device_name: String,
+        /// 自己的监听端口。对方要靠它把「被拨入」变成「下次也能拨回来」——
+        /// 本机固定端口被占用时会退到随机端口，光凭 IP 是拨不回来的。
+        /// 老版本不发这个字段，缺省按 0 处理（当作不知道）。
+        #[serde(default)]
+        port: u16,
     },
     Text {
         id: String,

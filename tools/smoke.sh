@@ -272,7 +272,52 @@ else
     cat "$WORK/gc.log"
 fi
 
+# ---------- 3b. 反向连接：被拨方也得记下「拨得回去」的地址 ----------
+# 现场：A 和 B 想要同一个固定端口（同一台机器上开两个实例就是这样），后来者
+# 只能退到随机端口。它拨通 B 之后，B 面板上的「连接」必须能拨回来——靠 Hello
+# 里带的监听端口。以前被拨方只记到空地址，于是只能单向连。
+RA="$WORK/rev-a"; RB="$WORK/rev-b"; mkdir -p "$RA" "$RB"
+CLIPSHARE_HOME="$RB" CLIPSHARE_NAME=接收端 CLIPSHARE_NO_SEND=1 CLIPSHARE_PORT=48641 \
+CLIPSHARE_AUTO_PAIR=1 "$BIN" --headless </dev/null >"$WORK/rev-b1.log" 2>&1 &
+REV_B_PID=$!; PIDS="$PIDS $REV_B_PID"
+sleep 2
+CLIPSHARE_HOME="$RA" CLIPSHARE_NAME=发送端 CLIPSHARE_NO_SEND=1 CLIPSHARE_PORT=48641 \
+CLIPSHARE_AUTO_PAIR=1 CLIPSHARE_PEERS="127.0.0.1:48641" \
+    "$BIN" --headless </dev/null >"$WORK/rev-a.log" 2>&1 &
+PIDS="$PIDS $!"
+
+if wait_for "A 端口被占后退到随机端口也能连上" 20 grep -q "^\[连接\] 接收端" "$WORK/rev-a.log"; then
+    pass "反向连接：占不到固定端口的一方仍能拨通"
+else
+    fail "反向连接：退到随机端口后连不上"
+    tail -12 "$WORK/rev-a.log"
+fi
+
+REV_ADDR=$(grep -o '"addr": "[^"]*"' "$RB/devices.json" 2>/dev/null | head -1 \
+    | sed 's/.*: "//; s/"$//')
+case "$REV_ADDR" in
+    *:[0-9]*) pass "反向连接：被拨方记下可拨地址 $REV_ADDR" ;;
+    *)        fail "反向连接：被拨方没记下可拨地址（${REV_ADDR}）" ;;
+esac
+
+# 用 B 记下的地址反过来拨 A：这就是用户点「连接」走的那条路
+kill "$REV_B_PID" 2>/dev/null
+wait "$REV_B_PID" 2>/dev/null
+sleep 1
+if [ -n "$REV_ADDR" ]; then
+    CLIPSHARE_HOME="$RB" CLIPSHARE_NAME=接收端 CLIPSHARE_NO_SEND=1 CLIPSHARE_PORT=48641 \
+    CLIPSHARE_PEERS="$REV_ADDR" "$BIN" --headless </dev/null >"$WORK/rev-b2.log" 2>&1 &
+    PIDS="$PIDS $!"
+    if wait_for "被拨方按记下的地址拨回去" 20 grep -q "^\[连接\] 发送端" "$WORK/rev-b2.log"; then
+        pass "反向连接：B 拨回 A 成功"
+    else
+        fail "反向连接：B 拨回 A 仍失败"
+        tail -12 "$WORK/rev-b2.log"
+    fi
+fi
+
 echo
+
 if [ "$FAILED" = "0" ]; then
     echo "全部通过"
 else

@@ -7,7 +7,7 @@ use crate::ui::Ui;
 
 use anyhow::{anyhow, bail, Result};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -309,11 +309,40 @@ fn verify(
     true
 }
 
-fn start_session(stream: TcpStream, ctx: NetCtx, initiator: bool) {
-    let remote = stream
-        .peer_addr()
+/// 这次连接该记下什么地址，好让「连接」按钮下次还能拨通。
+///
+/// - 拨号的一侧：留着自己拨的那个串（可能是 `nas.local:59280`，比 IP 耐 DHCP 变更）。
+///   但如果对端 Hello 里报的监听端口和拨的不一样，以对端报的为准——那才是它真正
+///   在听的口，记错了下次必然 ConnectionRefused。
+/// - 被拨的一侧：只有对方的来源 IP + Hello 里的端口。**绝不能**用 `peer_addr()`
+///   自己的源端口，那个端口连接一关就没了。
+/// - 对端是老版本、不带端口（`peer_port == 0`）：退回空串，别记一条注定连不上的地址。
+fn dialable_addr(
+    dialed: Option<SocketAddr>,
+    remote: &str,
+    peer_ip: Option<IpAddr>,
+    peer_port: u16,
+) -> String {
+    match dialed {
+        Some(d) => {
+            if peer_port == 0 || peer_port == d.port() {
+                remote.to_string()
+            } else {
+                format!("{}:{}", d.ip(), peer_port)
+            }
+        }
+        None => match (peer_ip, peer_port) {
+            (Some(ip), port) if port > 0 => format!("{ip}:{port}"),
+            _ => String::new(),
+        },
+    }
+}
+
+fn start_session(stream: TcpStream, ctx: NetCtx, initiator: bool, dialed: Option<SocketAddr>) {
+    let peer_sock = stream.peer_addr().ok();
+    let remote = peer_sock
         .map(|a| a.to_string())
-        .unwrap_or_else(|_| "?".to_string());
+        .unwrap_or_else(|| "?".to_string());
 
     let (channel, remote_public, sas) = match Channel::establish(stream, &ctx.identity, initiator) {
         Ok(v) => v,
@@ -332,19 +361,21 @@ fn start_session(stream: TcpStream, ctx: NetCtx, initiator: bool) {
     let hello = Msg::Hello {
         device_id: ctx.my_id.clone(),
         device_name: ctx.my_name.clone(),
+        port: ctx.port,
     };
     if channel.send(&hello).is_err() {
         return;
     }
 
     // 先拿对端身份（名称要显示在配对提示里），再做信任判断
-    let (peer_id, peer_name) = loop {
+    let (peer_id, peer_name, peer_port) = loop {
         match channel.recv() {
             Ok((KIND_JSON, body)) => match serde_json::from_slice::<Msg>(&body) {
                 Ok(Msg::Hello {
                     device_id,
                     device_name,
-                }) => break (device_id, device_name),
+                    port,
+                }) => break (device_id, device_name, port),
                 _ => continue,
             },
             Ok(_) => continue,
@@ -352,10 +383,18 @@ fn start_session(stream: TcpStream, ctx: NetCtx, initiator: bool) {
         }
     };
 
-    // 只有自己拨出去的地址才值得记下来给「自动重连」用。
-    // 对方拨进来时 stream.peer_addr() 拿到的是它的临时源端口，拿它去重连必然失败；
-    // 传空串让 devices 保留已知地址（没有就留空，不会被当成重连目标）。
-    let record_addr = if initiator { remote.as_str() } else { "" };
+    // 记下来的地址要「下次还拨得回来」。拨入的一方原本拿不到对方的监听端口
+    // （peer_addr() 只有临时源端口），于是只能记空——结果就是只能由拨号的一方
+    // 再发起，反过来点「连接」必然 ConnectionRefused。现在端口随 Hello 过来，
+    // 两边都能记成可拨的 地址:端口。
+    let record_addr = dialable_addr(dialed, &remote, peer_sock.map(|a| a.ip()), peer_port);
+
+    // 配对确认框里显示「对方是谁」。被拨入时 `remote` 带的是对方的临时源端口，
+    // 摆出来会让人以为那是能填的端口，所以只显示 IP。
+    let shown_addr = match (dialed, peer_sock) {
+        (None, Some(a)) => a.ip().to_string(),
+        _ => remote.clone(),
+    };
 
     if !verify(
         &ctx,
@@ -363,8 +402,8 @@ fn start_session(stream: TcpStream, ctx: NetCtx, initiator: bool) {
         &peer_name,
         &peer_id,
         &sas,
-        &remote,
-        record_addr,
+        &shown_addr,
+        &record_addr,
         initiator,
     ) {
         channel.close();
@@ -444,13 +483,14 @@ fn dial_inner(spec: &str, ctx: NetCtx, quiet: bool) {
             let _ = ctx.tx.send(Event::Connecting(addr.to_string()));
         }
         match TcpStream::connect_timeout(&addr, Duration::from_secs(4)) {
-            Ok(stream) => start_session(stream, ctx, true),
+            Ok(stream) => start_session(stream, ctx, true, Some(addr)),
             Err(e) => {
                 let reason = match e.kind() {
                     io::ErrorKind::TimedOut => "对方没有响应，检查地址和端口".to_string(),
-                    io::ErrorKind::ConnectionRefused => {
-                        "对方没在监听这个端口（是不是没打开 ClipShare？）".to_string()
-                    }
+                    io::ErrorKind::ConnectionRefused => format!(
+                        "对方没在监听 {} 端口（对方面板上「本机地址」显示的端口若不同，就填 IP:端口；也可能是对方没开 ClipShare）",
+                        addr.port()
+                    ),
                     _ => e.to_string(),
                 };
                 let _ = ctx.tx.send(Event::ConnectFailed {
@@ -468,7 +508,7 @@ pub fn accept_loop(listener: TcpListener, ctx: NetCtx) -> Result<()> {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let ctx2 = ctx.clone();
-            thread::spawn(move || start_session(stream, ctx2, false));
+            thread::spawn(move || start_session(stream, ctx2, false, None));
         }
     });
     Ok(())
@@ -513,6 +553,38 @@ mod tests {
         assert!(!is_usable_ipv4(Ipv4Addr::UNSPECIFIED));
         assert!(is_usable_ipv4(Ipv4Addr::new(192, 168, 123, 215)));
         assert!(is_usable_ipv4(Ipv4Addr::new(10, 25, 65, 11)));
+    }
+
+    // 被拨入的一方靠 Hello 里的端口把地址补全，否则「只能单向连」。
+    #[test]
+    fn inbound_peer_gets_dialable_address() {
+        let ip = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7)));
+        assert_eq!(
+            dialable_addr(None, "192.168.1.7:53912", ip, 48621),
+            "192.168.1.7:48621"
+        );
+        // 老版本不带端口：宁可留空，也不要记一条连不上的地址
+        assert_eq!(dialable_addr(None, "192.168.1.7:53912", ip, 0), "");
+    }
+
+    #[test]
+    fn dialer_keeps_hostname_unless_port_differs() {
+        let d: SocketAddr = "10.0.0.5:48621".parse().unwrap();
+        // 对端报的就是我们拨的端口 —— 留着主机名，比 IP 耐 DHCP 变更
+        assert_eq!(
+            dialable_addr(Some(d), "nas.local:48621", None, 48621),
+            "nas.local:48621"
+        );
+        // 对端说自己其实在 59280 —— 以它为准
+        assert_eq!(
+            dialable_addr(Some(d), "nas.local:48621", None, 59280),
+            "10.0.0.5:59280"
+        );
+        // 老版本对端：按拨的记
+        assert_eq!(
+            dialable_addr(Some(d), "nas.local:48621", None, 0),
+            "nas.local:48621"
+        );
     }
 
     // 复现本机现场：Clash TUN(198.18)、tailscale、docker、br-int、br-ext。
