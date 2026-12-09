@@ -249,6 +249,57 @@
         text-overflow: ellipsis;
         white-space: nowrap;
       }
+      .peer-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex: none;
+      }
+      .peer-actions .link.danger {
+        color: var(--err);
+      }
+      .rename-input {
+        width: 100%;
+        padding: 3px 6px;
+        border-radius: 7px;
+        border: 1px solid var(--accent);
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 12.5px;
+        -webkit-user-select: text;
+        user-select: text;
+      }
+      .rename-input:focus {
+        outline: none;
+      }
+      .del-q {
+        font-size: 11px;
+        color: var(--err);
+      }
+      .timeout-set {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex: none;
+        font-size: 11px;
+        color: var(--sub);
+      }
+      .timeout-set input {
+        width: 44px;
+        padding: 4px 6px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 12px;
+        text-align: center;
+      }
+      .timeout-set input:focus {
+        outline: none;
+        border-color: var(--accent);
+      }
       .addrow {
         display: flex;
         gap: 8px;
@@ -669,6 +720,15 @@
         padding: 7px 9px;
         line-height: 1.4;
       }
+      .countdown {
+        margin-top: 9px;
+        font-size: 11.5px;
+        color: var(--sub);
+        font-variant-numeric: tabular-nums;
+      }
+      .countdown.urgent {
+        color: var(--err);
+      }
       .filelist {
         margin: 11px 0 0;
         max-height: 168px;
@@ -745,6 +805,16 @@
               <i></i>
             </label>
           </div>
+          <div class="swrow">
+            <div class="swtext">
+              <div class="sw-title">接收确认倒计时</div>
+              <div class="sw-sub">超时未处理自动拒收；0 分 0 秒 = 不自动</div>
+            </div>
+            <div class="timeout-set">
+              <input id="offerMin" type="number" min="0" max="60" inputmode="numeric" /> 分
+              <input id="offerSec" type="number" min="0" max="59" inputmode="numeric" /> 秒
+            </div>
+          </div>
         </section>
 
         <section id="transfers"></section>
@@ -798,6 +868,8 @@
         offers: [],
         paused: false,
         cache: null,
+        // 文件确认框倒计时的定时器
+        offerTimer: null,
       };
 
       function humanSize(v) {
@@ -871,20 +943,72 @@
             const right = d.online
               ? `<div class="live">在线</div>`
               : `<button class="btn" data-connect="${ESC(d.addr)}">连接</button>`;
+            // 只对知道 id 的设备显示管理操作（id 是配对/连接后才有）
+            const manage = d.id
+              ? `<button class="link" data-rename="${ESC(d.id)}">改名</button>
+                 <button class="link danger" data-del="${ESC(d.id)}">删除</button>`
+              : "";
             return `
-          <div class="peer">
+          <div class="peer" data-peer="${ESC(d.id)}">
             <div class="avatar">${ESC(initials(d.name))}</div>
             <div class="peer-main">
               <div class="peer-name">${ESC(d.name)}</div>
               <div class="addr">${ESC(sub)}</div>
             </div>
-            ${right}
+            <div class="peer-actions">${right}${manage}</div>
           </div>`;
           })
           .join("");
         box.querySelectorAll("[data-connect]").forEach((b) => {
           b.onclick = () => doConnect(b.getAttribute("data-connect"));
         });
+        box.querySelectorAll("[data-rename]").forEach((b) => {
+          b.onclick = () => startRename(b.closest(".peer"), b.getAttribute("data-rename"));
+        });
+        box.querySelectorAll("[data-del]").forEach((b) => {
+          b.onclick = () => confirmDelete(b.closest(".peer"), b.getAttribute("data-del"));
+        });
+      }
+
+      // 行内改名：回车/失焦保存，Esc 取消。不弹窗，避免和文件确认框抢 modal。
+      function startRename(row, id) {
+        const d = state.devices.find((x) => x.id === id);
+        if (!d) return;
+        const main = row.querySelector(".peer-name");
+        main.innerHTML = `<input class="rename-input" id="renameInput" />`;
+        const input = main.querySelector("#renameInput");
+        input.value = d.name;
+        input.focus();
+        input.select();
+        let done = false;
+        const finish = (commit) => {
+          if (done) return;
+          done = true;
+          if (commit) invoke("rename_device", { id, alias: input.value });
+          else renderDevices();
+        };
+        input.onkeydown = (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            finish(true);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            finish(false);
+          }
+        };
+        input.onblur = () => finish(true);
+      }
+
+      // 行内两步确认删除，避免 window.confirm 在 webview 里不可靠
+      function confirmDelete(row, id) {
+        const d = state.devices.find((x) => x.id === id);
+        const name = d ? d.name : "这台设备";
+        const actions = row.querySelector(".peer-actions");
+        actions.innerHTML = `<span class="del-q">删除「${ESC(name)}」？</span>
+          <button class="link danger" id="delYes">删除</button>
+          <button class="link" id="delNo">取消</button>`;
+        actions.querySelector("#delYes").onclick = () => invoke("delete_device", { id });
+        actions.querySelector("#delNo").onclick = () => renderDevices();
       }
 
       async function doConnect(addr) {
@@ -985,6 +1109,10 @@
 
       // ---------- 弹框 ----------
       function closeModal() {
+        if (state.offerTimer) {
+          clearInterval(state.offerTimer);
+          state.offerTimer = null;
+        }
         el("modal-root").innerHTML = "";
         state.offerKey = null;
         state.pairKey = null;
@@ -1004,6 +1132,7 @@
               <h2>${ESC(o.peer)} 想发送 ${o.count} 个文件</h2>
               <p>共 ${size(o.total)}，接收完成前不会占用你现在的剪贴板</p>
               <div class="warnline">确认后才会开始传输。传输完成前剪贴板不会变化，现在粘贴会是上一次的内容。</div>
+              <div class="countdown" id="offerCountdown"></div>
               <div class="filelist">
                 ${shown
                   .map(
@@ -1023,6 +1152,37 @@
         el("offerAccept").onclick = () => answerOffer(true);
         el("offerReject").onclick = () => answerOffer(false);
         el("offerAccept").focus();
+
+        // 倒计时：引擎侧是权威超时（到点自动拒收并清理半截目录）。
+        // 这里只做展示，到 0 后等引擎的 offer-done 关闭，避免两边抢答。
+        clearInterval(state.offerTimer);
+        state.offerTimer = null;
+        const cd = el("offerCountdown");
+        if (o.timeout_secs > 0) {
+          let left = o.timeout_secs;
+          const tick = () => {
+            const box = el("offerCountdown");
+            if (!box) {
+              clearInterval(state.offerTimer);
+              state.offerTimer = null;
+              return;
+            }
+            if (left <= 0) {
+              clearInterval(state.offerTimer);
+              state.offerTimer = null;
+              box.textContent = "正在自动拒收…";
+              box.classList.add("urgent");
+              return;
+            }
+            box.textContent = `${left} 秒后自动拒收`;
+            box.classList.toggle("urgent", left <= 10);
+            left -= 1;
+          };
+          tick();
+          state.offerTimer = setInterval(tick, 1000);
+        } else {
+          cd.textContent = "不会自动拒收，需要你手动选择";
+        }
       }
 
       // 收到提议：同一时间只显示一个，其余排队。
@@ -1176,6 +1336,22 @@
         );
       };
 
+      // 接收确认倒计时：分 + 秒，0/0 = 关闭。即时写盘并对新提议生效。
+      async function saveOfferTimeout() {
+        const m = Math.min(60, Math.max(0, Number(el("offerMin").value) || 0));
+        const s = Math.min(59, Math.max(0, Number(el("offerSec").value) || 0));
+        el("offerMin").value = String(m);
+        el("offerSec").value = String(s);
+        const secs = await invoke("set_offer_timeout", { secs: m * 60 + s });
+        toast(
+          secs === 0
+            ? "接收确认框不再自动拒收"
+            : `接收确认框 ${secs} 秒未处理会自动拒收`
+        );
+      }
+      el("offerMin").onchange = saveOfferTimeout;
+      el("offerSec").onchange = saveOfferTimeout;
+
       el("pauseBtn").onclick = async () => {
         state.paused = !state.paused;
         await invoke("set_paused", { paused: state.paused });
@@ -1196,6 +1372,9 @@
         const opt = [...el("autoAccept").options].find((o) => Number(o.value) === mb);
         el("autoAccept").value = opt ? String(mb) : "20";
         el("autoReconnect").checked = !!s.auto_reconnect;
+        const t = Number(s.offer_timeout_secs) || 0;
+        el("offerMin").value = String(Math.floor(t / 60));
+        el("offerSec").value = String(t % 60);
         syncPauseUi();
       }
 

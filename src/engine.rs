@@ -10,7 +10,7 @@ use crate::files;
 use crate::net::{self, Peer, Peers};
 use crate::proto::{FileEntry, Msg};
 use crate::ui::{
-    CacheInfo, DeviceInfo, EntryInfo, HistoryItem, OfferInfo, Progress, StateInfo, Ui,
+    CacheInfo, DeviceInfo, DeviceOp, EntryInfo, HistoryItem, OfferInfo, Progress, StateInfo, Ui,
 };
 
 use anyhow::Result;
@@ -54,6 +54,8 @@ pub struct Config {
     pub peers: Vec<String>,
     /// 启动时自动重连已配对过的设备（面板上的开关，存在 settings.json 里）
     pub auto_reconnect: bool,
+    /// 接收文件确认框倒计时（秒），0 = 不自动拒收
+    pub offer_timeout_secs: u64,
     pub auto_accept: u64,
     pub auto_pair: bool,
     /// 只接收不发送：用于共享展示机，也用于双实例联调时定住传输方向
@@ -107,7 +109,9 @@ impl Config {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         // 面板上的开关存在 settings.json；环境变量能覆盖，方便脚本里开
-        let auto_reconnect = crate::settings::Settings::load(&home).auto_reconnect;
+        let settings = crate::settings::Settings::load(&home);
+        let auto_reconnect = settings.auto_reconnect;
+        let offer_timeout_secs = settings.offer_timeout_secs;
         Self {
             home,
             name,
@@ -115,6 +119,7 @@ impl Config {
             port,
             peers,
             auto_reconnect,
+            offer_timeout_secs,
             auto_accept: auto_mb * 1024 * 1024,
             auto_pair,
             no_send,
@@ -214,6 +219,8 @@ struct State {
     peers: Arc<Peers>,
     /// 用户手动添加过的设备地址（列表展示用；信任关系在 TrustStore 里）
     devices: Arc<Mutex<crate::devices::DeviceStore>>,
+    /// 删除设备时要按公钥撤销信任
+    trust: Arc<Mutex<crate::crypto::TrustStore>>,
     inbox_root: PathBuf,
     last_hash: Option<String>,
     pending_blob: HashMap<String, BlobCtx>,
@@ -221,7 +228,7 @@ struct State {
     sinks: HashMap<String, files::FileSink>,
     /// offer id → 对端设备 id。对端断开时要据此把没传完的 sink 放掉
     sink_peer: HashMap<String, String>,
-    /// 收件方：已经弹框、还在等用户处理的提议，用来做超时清理
+    /// 收件方：已经弹框、还在等用户处理的提议，值是自动拒收的截止时刻。
     offer_at: HashMap<String, Instant>,
     /// 发送方：已发出清单、等对端确认
     outbox: HashMap<String, Outbox>,
@@ -325,7 +332,7 @@ impl State {
             for d in &store.devices {
                 let is_online = !d.id.is_empty() && online.iter().any(|(id, _)| *id == d.id);
                 list.push(DeviceInfo {
-                    name: d.name.clone(),
+                    name: d.display_name().to_string(),
                     addr: d.addr.clone(),
                     id: d.id.clone(),
                     online: is_online,
@@ -346,6 +353,84 @@ impl State {
             }
         }
         self.ui.devices(list);
+    }
+
+    fn apply_device_op(&mut self, op: DeviceOp) {
+        match op {
+            DeviceOp::Rename { id, alias } => self.rename_device(&id, &alias),
+            DeviceOp::Delete { id } => self.delete_device(&id),
+        }
+    }
+
+    /// 给设备设本地别名。在线但还没落盘的设备先按 id 建一条再设。
+    fn rename_device(&mut self, id: &str, alias: &str) {
+        // 先取对端自报名字，避免持 devices 锁时再去锁 peers
+        let peer_name = self
+            .peers
+            .all()
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.name.clone());
+        {
+            let mut d = self.devices.lock().unwrap();
+            if !d.set_alias(id, alias) {
+                if let Some(name) = peer_name {
+                    d.upsert("", &name, id, "");
+                    d.set_alias(id, alias);
+                }
+            }
+            d.save(&self.cfg.home);
+        }
+        self.push_devices();
+    }
+
+    /// 删除设备：移除记录 + 撤销信任 + 断开在线连接。
+    /// 不撤销信任的话，对方再次连入会被 `remember()` 原样加回来，删了等于没删。
+    fn delete_device(&mut self, id: &str) {
+        let removed = {
+            let mut d = self.devices.lock().unwrap();
+            let r = d.remove(id);
+            d.save(&self.cfg.home);
+            r
+        };
+        if let Some(dev) = &removed {
+            if !dev.public.is_empty() {
+                let mut t = self.trust.lock().unwrap();
+                if t.remove(&dev.public) {
+                    t.save(&self.cfg.home);
+                }
+            }
+        }
+
+        let live: Vec<Arc<Peer>> = self
+            .peers
+            .all()
+            .into_iter()
+            .filter(|p| p.id == id)
+            .collect();
+        let was_online = !live.is_empty();
+        for p in live {
+            p.channel.close();
+            self.peers.remove(&p.id);
+        }
+        if was_online {
+            self.drop_peer_state(id);
+        }
+
+        self.push_devices();
+        self.push_peers();
+        let name = removed
+            .as_ref()
+            .map(|d| d.display_name().to_string())
+            .unwrap_or_else(|| "设备".to_string());
+        self.ui.toast(
+            "info",
+            &format!(
+                "已删除「{}」{}",
+                name,
+                if was_online { "并断开连接" } else { "" }
+            ),
+        );
     }
 
     /// 剪贴板变更事件可能比内容就绪更早到：很多应用会先 clear 再写入，
@@ -778,7 +863,11 @@ impl State {
         // 大文件：弹原生确认框，用户点了才回 FileAccept。
         // 录屏/远程协助时最容易踩的坑，所以提示语里必须点名「现在粘贴会是旧内容」。
         let rx = self.prompter.register(&id);
-        self.offer_at.insert(id.clone(), Instant::now());
+        let timeout = self.ui.offer_timeout_secs();
+        if timeout > 0 {
+            self.offer_at
+                .insert(id.clone(), Instant::now() + Duration::from_secs(timeout));
+        }
         self.ui.offer(OfferInfo {
             id: id.clone(),
             peer: peer.name.clone(),
@@ -794,6 +883,7 @@ impl State {
                     dir: e.dir,
                 })
                 .collect(),
+            timeout_secs: timeout,
         });
 
         let p = peer.clone();
@@ -802,10 +892,15 @@ impl State {
         let id2 = id.clone();
         let peer_name = peer.name.clone();
         thread::spawn(move || {
-            // 190 秒是兜底：正常情况下主循环的 expire_offers 会在 180 秒时先给出 Timeout
-            let verdict = rx
-                .recv_timeout(Duration::from_secs(190))
-                .unwrap_or(Answer::Timeout);
+            // 0 = 不自动拒收：一直等到用户处理，或对端撤回/掉线时被唤醒。
+            // 否则多给 10 秒宽限：主循环的 expire_offers 会先按 deadline 唤醒；
+            // 这里的超时只是兜底。
+            let verdict = if timeout == 0 {
+                rx.recv().unwrap_or(Answer::Cancelled)
+            } else {
+                rx.recv_timeout(Duration::from_secs(timeout + 10))
+                    .unwrap_or(Answer::Timeout)
+            };
             pr.forget(&id2);
             ui.offer_done(&id2);
             match verdict {
@@ -825,10 +920,9 @@ impl State {
                 Answer::Timeout => {
                     ui.toast(
                         "warn",
-                        &format!("{} 发来的文件超过 3 分钟没处理，已放弃", peer_name),
+                        &format!("{} 发来的文件 {} 秒没处理，已自动拒收", peer_name, timeout),
                     );
-                    // 不能回 FileReject：对面会以为用户点了「拒绝」。撤回才是实话。
-                    let _ = p.send(&Msg::FileCancel { id: id2 });
+                    let _ = p.send(&Msg::FileReject { id: id2 });
                 }
                 // 对方已经撤回了，这里不能再回 FileReject——那会让发起方以为用户点了拒绝
                 Answer::Cancelled => {}
@@ -906,12 +1000,13 @@ impl State {
         }
     }
 
-    /// 收件方：确认框开太久没人理。超时不能复用「用户拒绝」的文案。
+    /// 收件方：确认框开太久没人理，按设定倒计时自动拒收。
     fn expire_offers(&mut self) {
+        let now = Instant::now();
         let dead: Vec<String> = self
             .offer_at
             .iter()
-            .filter(|(_, t)| t.elapsed() >= Duration::from_secs(180))
+            .filter(|(_, deadline)| now >= **deadline)
             .map(|(id, _)| id.clone())
             .collect();
         for id in dead {
@@ -925,7 +1020,7 @@ impl State {
                 let _ = fs::remove_dir_all(&dir);
             }
             self.ui.offer_done(&id);
-            println!("[接收] 提议 3 分钟没处理，已放弃并清理");
+            println!("[接收] 提议超时未处理，已自动拒收并清理");
         }
     }
 
@@ -1156,6 +1251,7 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
         endpoint: net::local_endpoint(tcp_port),
         auto_accept_mb: ui.auto_accept() / 1048576,
         auto_reconnect: cfg.auto_reconnect,
+        offer_timeout_secs: ui.offer_timeout_secs(),
         paused: ui.paused(),
         trusted,
         home: cfg.home.display().to_string(),
@@ -1231,6 +1327,7 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
             ctx,
             peers,
             devices,
+            trust,
             inbox_root,
             last_hash: None,
             pending_blob: HashMap::new(),
@@ -1362,6 +1459,11 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
                             println!("[发送] 用户取消了这条文件清单");
                         }
                     }
+                    // 面板上对设备改名 / 删除
+                    for op in state.ui.take_device_ops() {
+                        state.apply_device_op(op);
+                    }
+
                     state.expire_outbox();
                     state.expire_offers();
 

@@ -15,12 +15,20 @@ pub struct Settings {
     /// 自动重连只对「已经手工配对过、公钥在信任库里」的那几台生效，且要用户自己打开。
     #[serde(default)]
     pub auto_reconnect: bool,
+    /// 接收文件确认框的倒计时（秒）。到点未处理自动拒收；0 表示不自动。
+    #[serde(default = "default_offer_timeout")]
+    pub offer_timeout_secs: u64,
+}
+
+fn default_offer_timeout() -> u64 {
+    180
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             auto_reconnect: false,
+            offer_timeout_secs: default_offer_timeout(),
         }
     }
 }
@@ -71,9 +79,18 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let s = Settings {
             auto_reconnect: true,
+            offer_timeout_secs: 45,
         };
         s.save(&dir);
-        assert!(Settings::load_file(&dir).auto_reconnect);
+        let back = Settings::load_file(&dir);
+        assert!(back.auto_reconnect);
+        assert_eq!(back.offer_timeout_secs, 45);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_timeout_falls_back_to_180() {
+        let s: Settings = serde_json::from_str(r#"{"auto_reconnect":true}"#).unwrap();
+        assert_eq!(s.offer_timeout_secs, 180);
     }
 }

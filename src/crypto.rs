@@ -95,6 +95,11 @@ impl TrustStore {
         self.peers.contains_key(public_hex)
     }
 
+    /// 撤销信任（删除设备时用）。返回是否原本存在。
+    pub fn remove(&mut self, public_hex: &str) -> bool {
+        self.peers.remove(public_hex).is_some()
+    }
+
     pub fn insert(&mut self, public_hex: &str, name: &str, sas: &str) {
         self.peers.insert(
             public_hex.to_string(),

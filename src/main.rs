@@ -106,7 +106,11 @@ fn main() {
 fn headless() -> anyhow::Result<()> {
     let cfg = Config::from_env();
     let prompter = Arc::new(Prompter::default());
-    let ui: Arc<dyn ui::Ui> = Arc::new(ui::CliUi::new(cfg.auto_accept, prompter.clone()));
+    let ui: Arc<dyn ui::Ui> = Arc::new(ui::CliUi::new(
+        cfg.auto_accept,
+        cfg.offer_timeout_secs,
+        prompter.clone(),
+    ));
     engine::start(cfg, ui, prompter)?;
     engine::block_forever();
     Ok(())

@@ -14,6 +14,10 @@ pub struct Device {
     /// 上次连通用过的地址，`ip:port`
     pub addr: String,
     pub name: String,
+    /// 用户起的本地别名。对方自报的 `name` 每次连接都会被 Hello 覆盖，
+    /// 所以别名必须单独存，不能写进 `name`。
+    #[serde(default)]
+    pub alias: Option<String>,
     #[serde(default)]
     pub id: String,
     #[serde(default)]
@@ -22,6 +26,16 @@ pub struct Device {
     /// 光有地址不够：信任被撤销之后，地址不该再有任何自动行为。
     #[serde(default)]
     pub public: String,
+}
+
+impl Device {
+    /// 面板上显示的名字：本地别名优先，否则用对方自报的名字。
+    pub fn display_name(&self) -> &str {
+        match self.alias.as_deref() {
+            Some(a) if !a.is_empty() => a,
+            _ => &self.name,
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -73,10 +87,37 @@ impl DeviceStore {
         self.devices.push(Device {
             addr: addr.to_string(),
             name: name.to_string(),
+            alias: None,
             id: id.to_string(),
             last_connected: now,
             public: public.to_string(),
         });
+    }
+
+    /// 设置本地别名；传空串表示清除。找不到该 id 返回 false。
+    pub fn set_alias(&mut self, id: &str, alias: &str) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        let Some(d) = self.devices.iter_mut().find(|d| d.id == id) else {
+            return false;
+        };
+        let trimmed = alias.trim();
+        d.alias = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        true
+    }
+
+    /// 按设备 id 移除，返回被删掉的记录（删除时要用它的 public 去撤销信任）。
+    pub fn remove(&mut self, id: &str) -> Option<Device> {
+        if id.is_empty() {
+            return None;
+        }
+        let pos = self.devices.iter().position(|d| d.id == id)?;
+        Some(self.devices.remove(pos))
     }
 
     /// 启动时自动重连的候选：地址、公钥都在，且公钥仍在信任库里。
@@ -141,5 +182,32 @@ mod tests {
         assert_eq!(s.devices.len(), 1);
         assert_eq!(s.devices[0].addr, "");
         assert!(s.reconnect_targets(|p| p == "xx").is_empty());
+    }
+
+    #[test]
+    fn alias_overrides_name_and_survives_upsert() {
+        let mut s = DeviceStore::default();
+        s.upsert("10.0.0.2:48621", "device-1234", "dev-a", "aa");
+        assert!(s.set_alias("dev-a", "  客厅台式机  "));
+        assert_eq!(s.devices[0].display_name(), "客厅台式机");
+        // 对方重新 Hello 会更新 name，但不能把别名冲掉
+        s.upsert("10.0.0.2:48621", "device-1234", "dev-a", "aa");
+        assert_eq!(s.devices[0].display_name(), "客厅台式机");
+        // 空别名 = 恢复对方原名
+        assert!(s.set_alias("dev-a", "   "));
+        assert_eq!(s.devices[0].display_name(), "device-1234");
+        assert!(!s.set_alias("nope", "x"));
+    }
+
+    #[test]
+    fn remove_by_id_returns_device() {
+        let mut s = DeviceStore::default();
+        s.upsert("10.0.0.2:48621", "a", "dev-a", "aa");
+        s.upsert("10.0.0.3:48621", "b", "dev-b", "bb");
+        let got = s.remove("dev-a").expect("应删到");
+        assert_eq!(got.public, "aa");
+        assert_eq!(s.devices.len(), 1);
+        assert_eq!(s.devices[0].id, "dev-b");
+        assert!(s.remove("dev-a").is_none());
     }
 }

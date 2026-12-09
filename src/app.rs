@@ -4,7 +4,9 @@
 //! 两者只通过 `Ui` trait（引擎 → 界面）和命令（界面 → 引擎）通信。
 
 use crate::engine::{self, Answer, Config, Prompter};
-use crate::ui::{CacheInfo, HistoryItem, OfferInfo, Outgoing, PeerInfo, Progress, StateInfo, Ui};
+use crate::ui::{
+    CacheInfo, DeviceOp, HistoryItem, OfferInfo, Outgoing, PeerInfo, Progress, StateInfo, Ui,
+};
 
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,12 +37,16 @@ pub struct AppUi {
     prompter: Arc<Prompter>,
     paused: AtomicBool,
     auto_accept: AtomicU64,
+    /// 接收文件确认框倒计时（秒），0 = 不自动
+    offer_timeout: AtomicU64,
     /// 用户点了「清理缓存」，等引擎下一轮轮询取走
     clean: AtomicBool,
     cache: Mutex<Option<CacheInfo>>,
     snapshot: Mutex<Option<StateInfo>>,
     /// 用户填的地址，等引擎下一轮 tick 取走
     connect: Mutex<Vec<String>>,
+    /// 设备改名 / 删除请求，等引擎下一轮 tick 取走
+    device_ops: Mutex<Vec<DeviceOp>>,
     /// 用户点了「取消发送」的清单 id，等引擎下一轮 tick 撤回
     cancels: Mutex<Vec<String>>,
     /// 待输入的配对码：prompt key → 期望值。校验在 Rust 侧做，前端拿不到。
@@ -64,6 +70,7 @@ impl AppUi {
         app: AppHandle,
         prompter: Arc<Prompter>,
         auto_accept: u64,
+        offer_timeout_secs: u64,
         home: std::path::PathBuf,
         auto_reconnect: bool,
     ) -> Arc<Self> {
@@ -72,16 +79,21 @@ impl AppUi {
             prompter,
             paused: AtomicBool::new(false),
             auto_accept: AtomicU64::new(auto_accept),
+            offer_timeout: AtomicU64::new(offer_timeout_secs),
             clean: AtomicBool::new(false),
             cache: Mutex::new(None),
             snapshot: Mutex::new(None),
             connect: Mutex::new(Vec::new()),
+            device_ops: Mutex::new(Vec::new()),
             cancels: Mutex::new(Vec::new()),
             expect: Mutex::new(std::collections::HashMap::new()),
             pending: Mutex::new(None),
             tries: Mutex::new(std::collections::HashMap::new()),
             devices: Mutex::new(Vec::new()),
-            settings: Mutex::new(crate::settings::Settings { auto_reconnect }),
+            settings: Mutex::new(crate::settings::Settings {
+                auto_reconnect,
+                offer_timeout_secs,
+            }),
             home,
         })
     }
@@ -237,6 +249,14 @@ impl Ui for AppUi {
         std::mem::take(&mut *self.connect.lock().unwrap())
     }
 
+    fn take_device_ops(&self) -> Vec<DeviceOp> {
+        std::mem::take(&mut *self.device_ops.lock().unwrap())
+    }
+
+    fn offer_timeout_secs(&self) -> u64 {
+        self.offer_timeout.load(Ordering::Relaxed)
+    }
+
     fn paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
@@ -349,6 +369,42 @@ fn set_auto_reconnect(ui: State<'_, Arc<AppUi>>, on: bool) -> bool {
     on
 }
 
+/// 接收文件确认框倒计时（秒）。当场写盘，下次启动仍生效；0 = 不自动拒收。
+#[tauri::command]
+fn set_offer_timeout(ui: State<'_, Arc<AppUi>>, secs: u64) -> u64 {
+    let secs = secs.min(3600);
+    ui.offer_timeout.store(secs, Ordering::Relaxed);
+    let mut s = ui.settings.lock().unwrap();
+    s.offer_timeout_secs = secs;
+    s.save(&ui.home);
+    secs
+}
+
+/// 给设备改本地别名（空串 = 恢复对方原名）。真正落地在引擎线程。
+#[tauri::command]
+fn rename_device(ui: State<'_, Arc<AppUi>>, id: String, alias: String) -> bool {
+    let id = id.trim().to_string();
+    if id.is_empty() {
+        return false;
+    }
+    ui.device_ops.lock().unwrap().push(DeviceOp::Rename {
+        id,
+        alias: alias.trim().to_string(),
+    });
+    true
+}
+
+/// 删除设备：引擎会移除记录、撤销信任，并在该设备在线时断开连接。
+#[tauri::command]
+fn delete_device(ui: State<'_, Arc<AppUi>>, id: String) -> bool {
+    let id = id.trim().to_string();
+    if id.is_empty() {
+        return false;
+    }
+    ui.device_ops.lock().unwrap().push(DeviceOp::Delete { id });
+    true
+}
+
 #[tauri::command]
 fn open_inbox(ui: State<'_, Arc<AppUi>>) -> Result<(), String> {
     let dir = ui
@@ -432,6 +488,9 @@ pub fn run() -> anyhow::Result<()> {
             set_paused,
             set_auto_accept,
             set_auto_reconnect,
+            set_offer_timeout,
+            rename_device,
+            delete_device,
             cancel_offer,
             open_inbox,
             get_cache,
@@ -446,6 +505,7 @@ pub fn run() -> anyhow::Result<()> {
                 handle.clone(),
                 prompter.clone(),
                 cfg.auto_accept,
+                cfg.offer_timeout_secs,
                 cfg.home.clone(),
                 cfg.auto_reconnect,
             );

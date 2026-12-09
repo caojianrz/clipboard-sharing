@@ -29,9 +29,19 @@ pub struct StateInfo {
     pub auto_accept_mb: u64,
     /// 启动时是否自动重连已配对设备（面板上的开关，改它走 `set_auto_reconnect`）
     pub auto_reconnect: bool,
+    /// 接收文件确认框的倒计时（秒），0 = 不自动拒收
+    pub offer_timeout_secs: u64,
     pub paused: bool,
     pub trusted: usize,
     pub home: String,
+}
+
+/// 面板上对设备行发起的操作，交给引擎线程落地（它才持有 DeviceStore / TrustStore）。
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub enum DeviceOp {
+    Rename { id: String, alias: String },
+    Delete { id: String },
 }
 
 /// 面板上的设备行：手动加过的地址 + 当前是否在线。
@@ -70,6 +80,8 @@ pub struct OfferInfo {
     pub count: usize,
     pub total: u64,
     pub entries: Vec<EntryInfo>,
+    /// 确认框倒计时（秒），0 = 不自动拒收
+    pub timeout_secs: u64,
 }
 
 #[derive(Serialize, Clone)]
@@ -125,6 +137,10 @@ pub trait Ui: Send + Sync + 'static {
     fn devices(&self, list: Vec<DeviceInfo>);
     /// 用户在面板里点了「连接」。取走即清空，引擎下一轮 tick 发起连接。
     fn take_connect_requests(&self) -> Vec<String>;
+    /// 用户在面板上改名 / 删除设备。取走即清空，引擎下一轮 tick 应用。
+    fn take_device_ops(&self) -> Vec<DeviceOp>;
+    /// 接收文件确认框的倒计时（秒），0 = 不自动拒收。
+    fn offer_timeout_secs(&self) -> u64;
     fn paused(&self) -> bool;
     fn auto_accept(&self) -> u64;
     /// 收件箱占用与最近一次清理结果
@@ -137,14 +153,16 @@ pub trait Ui: Send + Sync + 'static {
 pub struct CliUi {
     pub paused: bool,
     pub auto_accept: u64,
+    pub offer_timeout: u64,
     pub prompter: Arc<Prompter>,
 }
 
 impl CliUi {
-    pub fn new(auto_accept: u64, prompter: Arc<Prompter>) -> Self {
+    pub fn new(auto_accept: u64, offer_timeout: u64, prompter: Arc<Prompter>) -> Self {
         Self {
             paused: false,
             auto_accept,
+            offer_timeout,
             prompter,
         }
     }
@@ -254,6 +272,14 @@ impl Ui for CliUi {
     fn take_connect_requests(&self) -> Vec<String> {
         // 终端模式没有面板可点，连接靠 CLIPSHARE_PEERS 或重启时带地址
         Vec::new()
+    }
+
+    fn take_device_ops(&self) -> Vec<DeviceOp> {
+        Vec::new()
+    }
+
+    fn offer_timeout_secs(&self) -> u64 {
+        self.offer_timeout
     }
 
     /// 主动拨号的一方：必须输入对端屏幕上显示的码。三次机会，空行即放弃。
