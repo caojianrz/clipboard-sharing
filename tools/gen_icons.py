@@ -9,9 +9,13 @@
         应用图标。母版里主体顶到了画布 94%，而 macOS 官方网格是 1024 画布、
         824 主体（四周各留 100）——顶满会在 Dock 里比邻居大一圈。所以这里把
         主体裁出来重排到 80.5%，顺便把母版的白底换成透明（母版是 RGB，没有 alpha）。
-- icons/tray.png       macOS 菜单栏模板图：纯黑 + alpha，系统按深浅色自动反色
-- icons/tray-color.png Windows / Linux 托盘：彩色小牌子。黑色剪影在 Ubuntu 默认的
-                       深色顶栏上直接隐形，而 Linux 没有 macOS 的 template 反色机制
+- icons/tray.png       macOS 菜单栏模板图：纯黑 + alpha，系统按深浅色自动反色。
+                       菜单栏只有 22pt，插画缩下去就是一团，所以按母版的构成重画：
+                       剪贴板轮廓 + 夹子 + 两个反向箭头（母版里那对同步箭头）
+- icons/tray-color.png Windows / Linux 托盘：同一套形状上色（蓝底 + 白色板面、箭头镂空）。
+                       黑色剪影在 Ubuntu 默认的深色顶栏上直接隐形，而 Linux 没有
+                       macOS 的 template 反色机制；整张插画缩到 16~24px 又看不清，
+                       所以是「蓝色牌子 + 白色线稿」而不是直接缩母版
 - ui/icon.png          主界面左上角那个 34px 的 logo（前端 static 资源，得单独放一份）
 
 用法: python3 tools/gen_icons.py
@@ -73,6 +77,31 @@ def sd_capsule(x, y, x0, y0, x1, y1, r):
     t = 0.0 if bb <= 1e-12 else max(0.0, min(1.0, (px * bx + py * by) / bb))
     dx, dy = px - bx * t, py - by * t
     return (dx * dx + dy * dy) ** 0.5 - r
+
+
+def sd_triangle(x, y, pts):
+    """凸三角形内部为负（三条边半平面的最大值）。pts 按顺时针给（y 轴向下）。"""
+    m = -1e9
+    n = len(pts)
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        ex, ey = x1 - x0, y1 - y0
+        L = (ex * ex + ey * ey) ** 0.5 or 1.0
+        nx, ny = -ey / L, ex / L
+        m = max(m, nx * (x - x0) + ny * (y - y0))
+    return m
+
+
+def sd_arrow(x, y, x0, x1, yc, thick, head_len, head_w, dir=1):
+    """横向箭头：杆是胶囊，头是三角。dir=1 指右，-1 指左。"""
+    tip, base = (x1, x1 - head_len) if dir > 0 else (x0, x0 + head_len)
+    shaft = sd_capsule(x, y, x0 if dir > 0 else base, yc,
+                       base if dir > 0 else x1, yc, thick * 0.5)
+    pts = [(tip, yc), (base, yc - head_w * 0.5), (base, yc + head_w * 0.5)]
+    if dir < 0:
+        pts = [(tip, yc), (base, yc + head_w * 0.5), (base, yc - head_w * 0.5)]
+    return min(shaft, sd_triangle(x, y, pts))
 
 
 # ---------------------------------------------------------------- 画布
@@ -432,45 +461,84 @@ def crop_canvas(cv, x0, y0, w, h):
     return out
 
 
-def tray_color(master, size=64):
-    """Windows / Linux 托盘：把母版主体放大到几乎满画布。
+TRAY_UNIT = 64.0
 
-    Ubuntu 顶栏默认深色（#1d1d1d 一带），黑色剪影直接隐形，而 Linux 又没有
-    macOS 的 template 反色机制。所以用彩色小牌子——深浅色面板上都看得见。
-    托盘尺寸小，留白收到 3% 以内，否则 22px 下缩成一个小点。
+
+def tray_geometry(S, solid=False):
+    """托盘图的三块形状（剪贴板 / 夹子 / 一对反向箭头），按 64 网格定比例。
+
+    母版那张插画缩到 22px 是一团，这里只留构成：**剪贴板 + 双向箭头**。
+    比例是逐个尺寸看过 22 / 44 / 64 之后定的——箭头离边框至少 4px（64 网格），
+    头 16 宽（照默认 13 画，22px 下头会缩没、只剩两根横条）。
+
+    `solid=True` 给彩色版用：板面填实、箭头做成镂空。小尺寸下「白块 + 两个
+    蓝箭头」比「白线 + 白箭头」清楚得多，16px 都还认得出。
     """
-    pad = int(master.w * 0.03)
-    body = crop_canvas(master, 100 - pad, 100 - pad,
-                       master.w - 200 + 2 * pad, master.w - 200 + 2 * pad)
-    return resize_canvas(body, size)
+    u = S / TRAY_UNIT
+    cx, cy = 32.0 * u, 35.0 * u
+    hw, hh, r, stroke = 21.0 * u, 23.0 * u, 5.0 * u, 4.0 * u
+    tab_hw, tab_hh, tab_cy = 6.5 * u, 3.0 * u, 10.6 * u
+    y_top, y_bot = 26.5 * u, 43.5 * u
+    if solid:
+        alen, thick, hlen, hwid = 28.0 * u, 7.0 * u, 11.0 * u, 14.0 * u
+    else:
+        alen, thick, hlen, hwid = 24.0 * u, 5.2 * u, 12.0 * u, 16.0 * u
+
+    def body(x, y):
+        if solid:
+            # 实心：外轮廓往里收半个描边，给彩色牌子留一圈蓝边
+            return sd_round_rect(x, y, cx, cy - u, hw - stroke * 0.4,
+                                 hh - stroke * 0.4, max(r - u, 0.6 * u))
+        outer = sd_round_rect(x, y, cx, cy, hw, hh, r)
+        inner = sd_round_rect(x, y, cx, cy, hw - stroke, hh - stroke,
+                              max(r - stroke * 0.6, 0.6 * u))
+        return max(outer, -inner)
+
+    def tab(x, y):
+        return sd_round_rect(x, y, cx, tab_cy, tab_hw, tab_hh, tab_hh)
+
+    def arrows(x, y):
+        return min(
+            sd_arrow(x, y, cx - alen * 0.5, cx + alen * 0.5, y_top,
+                     thick, hlen, hwid, 1),
+            sd_arrow(x, y, cx - alen * 0.5, cx + alen * 0.5, y_bot,
+                     thick, hlen, hwid, -1),
+        )
+
+    return body, tab, arrows
 
 
 def draw_tray_mono(S=64):
     """macOS 菜单栏模板图：纯黑 + alpha，系统按深浅色自动反色。
 
-    菜单栏图标多是线稿，实心色块在浅色菜单栏上又黑又重，所以画轮廓：
-    卡片外框 + 夹子 + 三条内容线。内容线和母版里那几条横线一致。
+    菜单栏图标是线稿，实心色块在浅色栏上又黑又重，所以画轮廓：外框 + 夹子 +
+    两个反向箭头（母版里那对同步箭头，方向也照母版：上右下左）。
     """
-    W = S
-    cv = Canvas(W, W)
+    cv = Canvas(S, S)
     ink = (0.0, 0.0, 0.0)
+    for sd in tray_geometry(S):
+        cv.fill(sd, ink)
+    return cv
 
-    cx, cy = W * 0.5, W * 0.553
-    hw, hh = W * 0.3125, W * 0.352
-    r = W * 0.075
-    stroke = W * 0.082
-    outer = lambda x, y: sd_round_rect(x, y, cx, cy, hw, hh, r)
-    inner = lambda x, y: sd_round_rect(x, y, cx, cy, hw - stroke, hh - stroke,
-                                       max(r - stroke * 0.55, W * 0.01))
-    cv.fill(lambda x, y: max(outer(x, y), -inner(x, y)), ink)
 
-    ty = W * 0.203
-    cv.fill(lambda x, y: sd_round_rect(x, y, cx, ty, W * 0.156, W * 0.053,
-                                       W * 0.053), ink)
+def draw_tray_color(S=64):
+    """Windows / Linux 托盘：蓝色牌子 + 白色剪贴板 + 镂空箭头。
 
-    for frac, half in ((0.472, 0.150), (0.578, 0.150), (0.684, 0.086)):
-        cv.fill(lambda x, y, f=frac, h=half: sd_capsule(
-            x, y, cx - W * h, W * f, cx + W * h, W * f, W * 0.030), ink)
+    Ubuntu 顶栏默认深色（#1d1d1d 一带），黑色剪影直接隐形，而 Linux 又没有
+    macOS 的 template 反色机制；把整张插画缩到 16~24px 又糊得只剩色块。
+    蓝底白板两条需求都满足：深浅任务栏上都立得住，缩小也不散架。
+    """
+    cv = Canvas(S, S)
+    cv.fill(lambda x, y: sd_superellipse(x, y, S * 0.5, S * 0.5,
+                                        S * 0.477, S * 0.477, N_SQUIRCLE),
+            lambda x, y: (0.05 + 0.10 * (y / S),
+                          0.38 + 0.14 * (y / S),
+                          0.92))
+    body, tab, arrows = tray_geometry(S, solid=True)
+    white = (1.0, 1.0, 1.0)
+    cv.fill(body, white)
+    cv.fill(tab, white)
+    cv.fill(arrows, (0.06, 0.40, 0.90))
     return cv
 
 
@@ -547,7 +615,7 @@ def main():
     write_png(os.path.join(OUT, "128x128.png"), resize_canvas(master, 128))
     write_png(os.path.join(OUT, "128x128@2x.png"), resize_canvas(master, 256))
     write_png(os.path.join(OUT, "tray.png"), draw_tray_mono(64))
-    write_png(os.path.join(OUT, "tray-color.png"), tray_color(master, 64))
+    write_png(os.path.join(OUT, "tray-color.png"), draw_tray_color(64))
     # 界面里 .logo 是 34px，留到 128 给 3x 屏也不糊
     write_png(os.path.join(UI, "icon.png"), resize_canvas(master, 128))
     write_ico(os.path.join(OUT, "icon.ico"), master, [16, 24, 32, 48, 64, 128, 256])
