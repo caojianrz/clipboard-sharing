@@ -949,6 +949,19 @@
       }
 
       // ---------- 渲染 ----------
+      // 右上角状态胶囊只认设备列表里的 online，单独抽出来：
+      // 「连接建立」时先到的是 peers/state 事件，那时 devices 还是旧的（空的），
+      // 只有 devices 事件到达才是真知道有几台在线——所以它也得能单独重绘。
+      function renderStatus() {
+        const n = state.devices.filter((d) => d.online).length;
+        el("dot").className = "dot " + (state.paused ? "paused" : n ? "on" : "");
+        el("statusText").textContent = state.paused
+          ? "已暂停"
+          : n
+          ? `已连接 ${n} 台`
+          : "等待设备";
+      }
+
       function renderHeader() {
         const s = state.info;
         if (!s) return;
@@ -962,20 +975,15 @@
         el("myAddr").innerHTML =
           "本机地址 <b>" + ESC(s.endpoint || "") + "</b> · 让对方填这个" + busy;
         // 在线台数以设备列表为准：peers 事件可能早于页面加载，设备快照会补上
-        const n = state.devices.filter((d) => d.online).length;
-        const dot = el("dot");
-        dot.className = "dot " + (state.paused ? "paused" : n ? "on" : "");
-        el("statusText").textContent = state.paused
-          ? "已暂停"
-          : n
-          ? `已连接 ${n} 台`
-          : "等待设备";
+        renderStatus();
       }
 
       function renderDevices() {
         const box = el("devices");
         const list = state.devices;
         const online = list.filter((d) => d.online).length;
+        renderStatus();
+        el("peerCount").textContent = online ? `${online} 台在线` : "";
         el("peerCount").textContent = online ? `${online} 台在线` : "";
         if (!list.length) {
           box.innerHTML = `<div class="empty">还没有设备。在下面填对方的 IP 或主机名，两台都开着 ClipShare 就能连上。</div>`;
