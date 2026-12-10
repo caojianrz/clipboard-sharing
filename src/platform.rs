@@ -98,13 +98,12 @@ pub fn read_current(ctx: &ClipboardContext) -> Option<ClipContent> {
                     return Some(ClipContent::Files { paths });
                 }
             }
-            let paths: Vec<String> = text
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .map(normalize_path)
-                .collect();
-            if !paths.is_empty() {
+            // 只有「这串路径在本机真的存在」才当成复制了文件。
+            // 否则它就是一串普通文本——比如文档里抄下来的一条远端路径
+            // （`/home/x/...`、别人的项目目录），拿去当文件发只会读到空清单、
+            // 然后被静默跳过；同时 poll_text 也会因为同一判断而不敢当文本发，
+            // 两处一起把这条复制彻底吃掉。
+            if let Some(paths) = existing_paths(&text) {
                 return Some(ClipContent::Files { paths });
             }
         }
@@ -150,6 +149,37 @@ pub fn read_files(ctx: &ClipboardContext) -> Vec<String> {
         .iter()
         .map(|p| normalize_path(p))
         .collect()
+}
+
+/// 把文本按行解析成路径，**每一行都必须在本机存在**才返回。
+/// 任何一行 stat 失败就整段放弃——只要有一行不是真文件，这段文字就不是文件清单。
+///
+/// 这里用 `symlink_metadata`，与 `files::collect_entries` 的门槛保持一致：
+/// 符号链接本身存在即算数，不跟随、不展开，避免在断链上白等一次 IO。
+fn existing_paths(text: &str) -> Option<Vec<String>> {
+    let mut paths = Vec::new();
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let p = normalize_path(line);
+        if std::fs::symlink_metadata(&p).is_err() {
+            return None;
+        }
+        paths.push(p);
+    }
+    if paths.is_empty() {
+        None
+    } else {
+        Some(paths)
+    }
+}
+
+/// 剪贴板里的这段文本是不是「一批真实存在的文件路径」。
+/// `poll_text` 用它决定要不要跳过——形状像路径但站不住脚的，必须当文本发出去。
+pub(crate) fn is_file_list(text: &str) -> bool {
+    looks_like_paths(text) && existing_paths(text).is_some()
 }
 
 /// X11 的 `get_files()` 返回的是 URI 列表（`file:///tmp/a/b`），macOS 与 Windows 返回原生路径。
@@ -247,6 +277,29 @@ mod tests {
         assert!(!looks_like_paths("/tmp/a\n这一行是说明文字"));
         assert!(!looks_like_paths(""));
         assert!(!looks_like_paths("\n\n"));
+    }
+
+    /// 这个 case 是线上真事：从文档里抄一条远端路径（`/home/...` 在本机不存在），
+    /// 形状过关被判成文件，于是既不按文件发（清单为空被跳过），也不按文本发。
+    #[test]
+    fn path_looking_text_that_does_not_exist_stays_text() {
+        let text = "/home/jackcao/.opencode/plan/platform-settings-mockup/platform.html";
+        assert!(looks_like_paths(text), "形状确实是路径");
+        assert!(!is_file_list(text), "但本机没有这个文件，不能当文件清单");
+        assert_eq!(existing_paths(text), None);
+    }
+
+    #[test]
+    fn existing_file_is_a_file_list() {
+        let dir = std::env::temp_dir().join("clipshare-test-paths");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.txt");
+        std::fs::write(&f, b"x").unwrap();
+        let p = f.to_string_lossy().to_string();
+        assert!(is_file_list(&p));
+        // 一行真文件 + 一行假路径，整段都不能算清单
+        assert!(!is_file_list(&format!("{p}\n/home/jackcao/nope.txt")));
+        std::fs::remove_file(&f).ok();
     }
 
     #[test]

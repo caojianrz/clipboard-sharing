@@ -658,14 +658,15 @@ impl State {
 
     /// 剪贴板监听会漏事件（macOS 上实测：文件变更收到了，紧接着的文本变更却没有回调）。
     /// 每 2 秒补一次「只读文本」的轮询兜底：文本读取很便宜，不碰图片就没有解码开销。
-    /// 路径串跳过——那是复制文件时剪贴板里的兜底形态，交给文件那条链处理。
+    /// 只在「这段路径确实指向本机文件」时跳过——那是复制文件时剪贴板里的兜底形态，
+    /// 交给文件那条链处理；形状像路径但文件不存在的，就是普通文本，该发。
     fn poll_text(&mut self) {
         if self.paused || self.cfg.no_send {
             return;
         }
         if let Some(ctx) = self.ctx.as_ref() {
             if let Ok(text) = ctx.get_text() {
-                if !text.is_empty() && !crate::platform::looks_like_paths(&text) {
+                if !text.is_empty() && !crate::platform::is_file_list(&text) {
                     self.send_text(text);
                 }
             }
