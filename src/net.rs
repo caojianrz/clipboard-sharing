@@ -80,6 +80,9 @@ pub struct NetCtx {
     pub default_port: u16,
     pub peers: Arc<Peers>,
     pub tx: Sender<Event>,
+    /// 这次拨号是否为「后台自动重连」。握手的失败事件也按它决定要不要弹 toast——
+    /// 自动重连失败是常态（对方关机/离网），弹红字只会刷屏。
+    pub quiet: bool,
 }
 
 /// 本机在局域网里的地址，用来提示用户「让对方填这个」。
@@ -354,7 +357,7 @@ fn start_session(stream: TcpStream, ctx: NetCtx, initiator: bool, dialed: Option
             let _ = ctx.tx.send(Event::ConnectFailed {
                 addr: remote,
                 why: format!("握手失败：{e}"),
-                quiet: false,
+                quiet: ctx.quiet,
             });
             return;
         }
@@ -460,7 +463,7 @@ pub fn dial(spec: &str, ctx: NetCtx) {
     dial_inner(spec, ctx, false)
 }
 
-/// 启动时自动重连专用：失败不弹错误。
+/// 启动时自动重连 / 掉线后台重连专用：失败不弹错误。
 ///
 /// 对方只是没开机、还没连上 Wi-Fi，这是常态，不是故障；启动时甩一串红色 toast
 /// 只会让人以为软件坏了。真正的失败原因照样写日志，排查时翻得到。
@@ -469,6 +472,8 @@ pub fn dial_quiet(spec: &str, ctx: NetCtx) {
 }
 
 fn dial_inner(spec: &str, ctx: NetCtx, quiet: bool) {
+    let mut ctx = ctx;
+    ctx.quiet = quiet;
     let spec = spec.trim().to_string();
     thread::spawn(move || {
         let addr = match parse_endpoint(&spec, ctx.default_port) {

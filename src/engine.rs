@@ -246,6 +246,14 @@ struct State {
     outbox: HashMap<String, Outbox>,
     /// 收端：正在拼装的分片清单（对端 id → 状态）
     offer_parts: HashMap<String, OfferAssemble>,
+    /// 后台自动重连：每台设备上次尝试的时间（按地址节流，避免狂拨）
+    auto_attempted: HashMap<String, Instant>,
+    /// 掉线设备的快速重连队列：地址 → 到期时刻（掉线后 3 秒拨）
+    reconnect_soon: HashMap<String, Instant>,
+    /// 用户手动断开的设备（按设备 id）：不许自动重连打扰，直到重连成功
+    no_auto_reconnect: HashSet<String>,
+    /// 上一次周期巡检重连的时间
+    last_reconnect_sweep: Instant,
     attempted: HashMap<String, Instant>,
     ui: Arc<dyn Ui>,
     prompter: Arc<Prompter>,
@@ -357,6 +365,74 @@ impl State {
         }
     }
 
+    fn device_addr(&self, id: &str) -> Option<String> {
+        let store = self.devices.lock().unwrap();
+        store
+            .devices
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.addr.clone())
+    }
+
+    /// 后台自动重连。两道轮：
+    /// 1. 掉线快速重连——已知地址的设备掉线 3 秒后补拨；
+    /// 2. 周期巡检——每 10 秒把「已配对、信任、当前不在线」的设备补拨一轮，
+    ///    覆盖掉线没被事件通知到、以及对方后开机的情况。
+    ///
+    /// 只拨信任库里的地址；失败安静处理（对方关机是常态，不弹红字）。
+    /// 用户手动断开的设备被 `no_auto_reconnect` 压住，重连成功（PeerUp）后解除。
+    fn reconnect_tick(&mut self, net_ctx: &net::NetCtx) {
+        if !self.cfg.auto_reconnect {
+            return;
+        }
+        let now = Instant::now();
+
+        let due: Vec<String> = self
+            .reconnect_soon
+            .iter()
+            .filter(|(_, t)| **t <= now)
+            .map(|(a, _)| a.clone())
+            .collect();
+        for addr in due {
+            self.reconnect_soon.remove(&addr);
+            self.auto_dial(&addr, net_ctx);
+        }
+
+        if now.duration_since(self.last_reconnect_sweep) < Duration::from_secs(10) {
+            return;
+        }
+        self.last_reconnect_sweep = now;
+        let online: HashSet<String> = self.peers.all().iter().map(|p| p.id.clone()).collect();
+        let targets: Vec<String> = {
+            let store = self.devices.lock().unwrap();
+            let trust = self.trust.lock().unwrap();
+            store
+                .devices
+                .iter()
+                .filter(|d| !d.addr.is_empty() && !d.public.is_empty() && trust.is_trusted(&d.public))
+                .filter(|d| !online.contains(&d.id) && !self.no_auto_reconnect.contains(&d.id))
+                .map(|d| d.addr.clone())
+                .collect()
+        };
+        for addr in targets {
+            self.auto_dial(&addr, net_ctx);
+        }
+    }
+
+    /// 同一地址 30 秒最多拨一次。拨号本身有 4 秒超时，对方真离线时
+    /// 每次巡检也就白等一次 TCP connect，不会堆积。
+    fn auto_dial(&mut self, addr: &str, net_ctx: &net::NetCtx) {
+        let now = Instant::now();
+        if let Some(t) = self.auto_attempted.get(addr) {
+            if now.duration_since(*t) < Duration::from_secs(30) {
+                return;
+            }
+        }
+        self.auto_attempted.insert(addr.to_string(), now);
+        println!("[连接] 自动重连 {addr}");
+        net::dial_quiet(addr, net_ctx.clone());
+    }
+
     fn push_peers(&self) {
         let list = self
             .peers
@@ -458,6 +534,11 @@ impl State {
             d.save(&self.cfg.home);
             r
         };
+        // 删除的设备不要再出现在重连相关的名单里（地址要在移除记录前取）
+        self.no_auto_reconnect.remove(id);
+        if let Some(dev) = &removed {
+            self.reconnect_soon.remove(&dev.addr);
+        }
         if let Some(dev) = &removed {
             if !dev.public.is_empty() {
                 let mut t = self.trust.lock().unwrap();
@@ -1367,6 +1448,7 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
         default_port: cfg.port,
         peers: peers.clone(),
         tx: tx.clone(),
+        quiet: false,
     };
 
     ui.state(StateInfo {
@@ -1464,6 +1546,10 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
             offer_at: HashMap::new(),
             outbox: HashMap::new(),
             offer_parts: HashMap::new(),
+            auto_attempted: HashMap::new(),
+            reconnect_soon: HashMap::new(),
+            no_auto_reconnect: HashSet::new(),
+            last_reconnect_sweep: Instant::now(),
             attempted: HashMap::new(),
             ui: ui.clone(),
             prompter,
@@ -1508,6 +1594,11 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
 
                     Event::PeerUp(id, name) => {
                         println!("[连接] {} ({})", name, id);
+                        // 重连成功：解除手动断开的抑制，清掉未到期的补拨排队
+                        state.no_auto_reconnect.remove(&id);
+                        if let Some(addr) = state.device_addr(&id) {
+                            state.reconnect_soon.remove(&addr);
+                        }
                         state.ui.toast("info", &format!("已连接 {}", name));
                         state.push_peers();
                         state.push_devices();
@@ -1517,6 +1608,16 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
                         println!("[断开] {}", id);
                         state.drop_peer_state(&id);
                         state.expire_outbox();
+                        // 信任过的设备掉线：3 秒后自动补拨。用户手动断开的
+                        // 已经在 no_auto_reconnect 里，不会进这个队列。
+                        if !state.no_auto_reconnect.contains(&id) {
+                            if let Some(addr) = state.device_addr(&id) {
+                                if !addr.is_empty() {
+                                    state.reconnect_soon
+                                        .insert(addr, Instant::now() + Duration::from_secs(3));
+                                }
+                            }
+                        }
                         state.push_peers();
                         state.push_devices();
                     }
@@ -1564,6 +1665,9 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
                     }
                 },
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // 后台自动重连巡检：掉线补拨 + 周期巡检已配对设备
+                    state.reconnect_tick(&net_ctx);
+
                     // 用户在面板里点了「连接」：统一在这里发起，同一地址 5 秒内只拨一次，
                     // 免得连点弹出好几个配对框。
                     for spec in state.ui.take_connect_requests() {
@@ -1581,6 +1685,9 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
                     // 返回错误 → 自己从 peers 摘掉并发 PeerDown，界面随之变回「未连接」。
                     // 这里不直接 remove，否则那一步会和 PeerDown 里的清理撞在一起。
                     for id in state.ui.take_disconnect_requests() {
+                        // 手动断开不许自动重连打扰：登记进抑制名单，
+                        // 直到这条连接重新建立（PeerUp）才解除。
+                        state.no_auto_reconnect.insert(id.clone());
                         let hit = state
                             .peers
                             .all()
