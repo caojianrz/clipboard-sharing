@@ -213,6 +213,16 @@ struct Outbox {
     at: Instant,
 }
 
+/// 收端拼装超大清单的中间态：FileOfferHead 之后按序攒 FileOfferPart，
+/// 攒够 count 条才交给 on_offer 走正常的弹框流程。按对端分 key，
+/// 两个设备同时发大清单互不干扰。
+struct OfferAssemble {
+    id: String,
+    total: u64,
+    count: usize,
+    entries: Vec<FileEntry>,
+}
+
 struct State {
     cfg: Config,
     /// 剪贴板上下文。Wayland/X11 初始化失败时为 None：网络与文件接收仍要能跑，
@@ -234,6 +244,8 @@ struct State {
     offer_at: HashMap<String, Instant>,
     /// 发送方：已发出清单、等对端确认
     outbox: HashMap<String, Outbox>,
+    /// 收端：正在拼装的分片清单（对端 id → 状态）
+    offer_parts: HashMap<String, OfferAssemble>,
     attempted: HashMap<String, Instant>,
     ui: Arc<dyn Ui>,
     prompter: Arc<Prompter>,
@@ -291,6 +303,57 @@ impl State {
             if p.send(msg).is_err() {
                 self.peers.remove(&p.id);
             }
+        }
+    }
+
+    /// 单帧 JSON 的安全预算。Noise 上限 65535-16-1，留一半余量，
+    /// 一是给 JSON 转义留空间，二是防止以后有人改结构时踩线。
+    const OFFER_BATCH_BUDGET: usize = 30_000;
+
+    /// 发出文件清单。清单小时一帧 `FileOffer`；大目录（几百上千个条目）会把
+    /// JSON 撑过 Noise 单帧上限，`Channel::with` 写失败时会 shutdown 连接——
+    /// 对端表现为「已断开，没有发出去」。所以超预算时分片成 Head + Part。
+    fn broadcast_offer(&self, id: &str, total: u64, entries: Vec<FileEntry>) {
+        // 每条按 rel 字节数 ×3 估（含 JSON 转义最坏情形），宁小勿大
+        let width = |e: &FileEntry| e.rel.as_bytes().len() * 3 + 64;
+        let est: usize = entries.iter().map(|e| width(e)).sum::<usize>() + 128;
+        if est <= Self::OFFER_BATCH_BUDGET {
+            self.broadcast(&Msg::FileOffer {
+                id: id.to_string(),
+                total,
+                entries,
+            });
+            return;
+        }
+        println!(
+            "[发出] 清单过大（约 {} 条），分片发送",
+            entries.len()
+        );
+        let count = entries.len();
+        self.broadcast(&Msg::FileOfferHead {
+            id: id.to_string(),
+            total,
+            count,
+        });
+        let mut batch: Vec<FileEntry> = Vec::new();
+        let mut size = 256 + id.len();
+        for e in entries {
+            let w = width(&e);
+            if !batch.is_empty() && size + w > Self::OFFER_BATCH_BUDGET {
+                self.broadcast(&Msg::FileOfferPart {
+                    id: id.to_string(),
+                    entries: std::mem::take(&mut batch),
+                });
+                size = 256 + id.len();
+            }
+            size += w;
+            batch.push(e);
+        }
+        if !batch.is_empty() {
+            self.broadcast(&Msg::FileOfferPart {
+                id: id.to_string(),
+                entries: batch,
+            });
         }
     }
 
@@ -485,6 +548,8 @@ impl State {
             self.prompter.answer_with(&id, Answer::Cancelled);
             self.ui.offer_done(&id);
         }
+        // 没拼完的清单分片一并放掉，否则对端重连后新清单会被旧的半截污染
+        self.offer_parts.remove(peer_id);
         if n > 0 {
             println!(
                 "[接收] 对端断开，丢弃 {} 个未完成的接收（半截目录交给缓存清理按 TTL 收走）",
@@ -623,11 +688,7 @@ impl State {
                     count,
                     total,
                 });
-                self.broadcast(&Msg::FileOffer {
-                    id,
-                    total,
-                    entries: entries.into_iter().map(|(e, _)| e).collect(),
-                });
+                self.broadcast_offer(&id, total, entries.into_iter().map(|(e, _)| e).collect());
             }
         }
     }
@@ -658,15 +719,18 @@ impl State {
 
     /// 剪贴板监听会漏事件（macOS 上实测：文件变更收到了，紧接着的文本变更却没有回调）。
     /// 每 2 秒补一次「只读文本」的轮询兜底：文本读取很便宜，不碰图片就没有解码开销。
-    /// 只在「这段路径确实指向本机文件」时跳过——那是复制文件时剪贴板里的兜底形态，
-    /// 交给文件那条链处理；形状像路径但文件不存在的，就是普通文本，该发。
+    /// 路径串只在「剪贴板同时还有文件形态」时跳过——那是复制文件时附带的路径文本，
+    /// 交给文件那条链处理；只有纯文本时，路径就该当文本发（用户要同步的是文字）。
     fn poll_text(&mut self) {
         if self.paused || self.cfg.no_send {
             return;
         }
         if let Some(ctx) = self.ctx.as_ref() {
             if let Ok(text) = ctx.get_text() {
-                if !text.is_empty() && !crate::platform::is_file_list(&text) {
+                if !text.is_empty()
+                    && !(crate::platform::looks_like_paths(&text)
+                        && crate::platform::files_now(ctx).is_some())
+                {
                     self.send_text(text);
                 }
             }
@@ -718,6 +782,43 @@ impl State {
 
             Msg::FileOffer { id, total, entries } => {
                 self.on_offer(peer, id, entries, total);
+            }
+
+            Msg::FileOfferHead { id, total, count } => {
+                // 新的大清单分片开始：替换这个对端之前没拼完的半截。
+                // count 是对端声称的条目总数，设个上限防恶意值把内存吃爆。
+                if count > 1_000_000 {
+                    eprintln!("[接收] 清单条目数异常（{}），忽略", count);
+                    return;
+                }
+                self.offer_parts.insert(
+                    peer.id.clone(),
+                    OfferAssemble {
+                        id,
+                        total,
+                        count,
+                        entries: Vec::new(),
+                    },
+                );
+            }
+
+            Msg::FileOfferPart { id, entries } => {
+                let done = match self.offer_parts.get_mut(&peer.id) {
+                    Some(a) if a.id == id => {
+                        a.entries.extend(entries);
+                        a.entries.len() >= a.count
+                    }
+                    _ => {
+                        // 没有对应的头、或 id 对不上：协议乱序，丢掉这批
+                        eprintln!("[接收] 清单分片没有对应的头，丢弃");
+                        false
+                    }
+                };
+                if done {
+                    if let Some(a) = self.offer_parts.remove(&peer.id) {
+                        self.on_offer(peer, a.id, a.entries, a.total);
+                    }
+                }
             }
 
             Msg::FileAccept { id } => {
@@ -1362,6 +1463,7 @@ pub fn start(cfg: Config, ui: Arc<dyn Ui>, prompter: Arc<Prompter>) -> Result<()
             sink_peer: HashMap::new(),
             offer_at: HashMap::new(),
             outbox: HashMap::new(),
+            offer_parts: HashMap::new(),
             attempted: HashMap::new(),
             ui: ui.clone(),
             prompter,

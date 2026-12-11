@@ -40,9 +40,24 @@ pub enum Msg {
         len: u32,
     },
     /// 只发元数据，等对方确认后再传字节。这是「不预取」的关键。
+    ///
+    /// 清单一帧装不下时（大目录，成百上千个条目），改发 `FileOfferHead` +
+    /// 若干 `FileOfferPart`。老版本不认识这两个新消息，收到就断连——
+    /// 传大目录需要两端都升到这个版本。
     FileOffer {
         id: String,
         total: u64,
+        entries: Vec<FileEntry>,
+    },
+    /// 超大清单的第一帧：只有总数，entries 由后面的 FileOfferPart 按序拼齐。
+    FileOfferHead {
+        id: String,
+        total: u64,
+        count: usize,
+    },
+    /// 清单的一部分。同一连接上按序到达，收到 count 个为止。
+    FileOfferPart {
+        id: String,
         entries: Vec<FileEntry>,
     },
     FileAccept {
